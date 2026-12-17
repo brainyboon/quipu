@@ -132,6 +132,12 @@ NEVER_SUPERSEDE_KINDS = {"index"}
 # three items every single run and the queue fills with noise nobody can ever
 # close. Do not compare them against anything.
 COMPOSED_FILES = {"USER.md", "USER.pinned.md"}
+
+
+def is_composed(rel):
+    """USER.md, USER.pinned.md, and every other person's USER.<name>[.pinned].md."""
+    rel = os.path.basename((rel or "").strip())
+    return rel in COMPOSED_FILES or bool(re.match(r"^USER\.[a-z0-9_-]+(\.pinned)?\.md$", rel))
 # `repo/.worktrees/<feature>-<date>` is a template, not a path that
 # went missing. Anything with a placeholder or a glob in it is documentation.
 TEMPLATE_CHARS = set("<>{}*?$")
@@ -158,7 +164,7 @@ def file_review(con, kind, rels, detail):
     queue nobody reads.
     """
     a, b = (rels.split("|", 1) + [""])[:2]
-    if a.strip() in COMPOSED_FILES or b.strip() in COMPOSED_FILES:
+    if is_composed(a) or is_composed(b):
         return
     dup = con.execute(
         "SELECT 1 FROM review WHERE status='open' AND kind=? AND rels=? LIMIT 1",

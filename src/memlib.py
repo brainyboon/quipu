@@ -12,7 +12,6 @@ and writes into the index; retrieval at prompt time is pure SQLite and stays
 under 100ms.
 """
 
-import fcntl
 import hashlib
 import json
 import os
@@ -20,13 +19,101 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import time
+
+try:                       # POSIX
+    import fcntl
+except ImportError:        # Windows: Claude Code runs natively there too
+    fcntl = None
+    import msvcrt
+
+
+def flock_nb(fh):
+    """Take an exclusive, non-blocking lock on an open file. Raises IOError if held.
+
+    fcntl does not exist on Windows, and importing it at the top of this module
+    took the whole memory system down there. msvcrt locks a byte range instead
+    of the file, which is enough for a lock file nobody reads.
+    """
+    if fcntl is not None:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return
+    fh.seek(0)
+    try:
+        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError as exc:
+        raise IOError(str(exc))
+
+
+def funlock(fh):
+    if fcntl is not None:
+        fcntl.flock(fh, fcntl.LOCK_UN)
+        return
+    try:
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+    except OSError:
+        pass
+
+
+def detach_kwargs():
+    """Popen kwargs for a child that must outlive the hook that started it.
+
+    Claude Code kills a hook's process group when the hook exits. On POSIX a new
+    session escapes that; on Windows the equivalent is a detached process in its
+    own group, and start_new_session is silently ignored there.
+    """
+    if os.name == "nt":
+        # CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP. Not DETACHED_PROCESS: a
+        # detached child has no console, so every git and claude it starts
+        # would open a window of its own on the desktop.
+        return {"creationflags": 0x08000000 | 0x00000200}
+    return {"start_new_session": True}
+
+
+def quiet_windows_children():
+    """Under pythonw (Task Scheduler), stop each child console app flashing a window."""
+    if os.name != "nt" or not sys.executable.lower().endswith("pythonw.exe"):
+        return
+    real_init = subprocess.Popen.__init__
+
+    def init(self, *a, **kw):
+        kw["creationflags"] = kw.get("creationflags", 0) | 0x08000000
+        real_init(self, *a, **kw)
+    subprocess.Popen.__init__ = init
+
+
+quiet_windows_children()
+
+
+# ---------------------------------------------------------------- people
+# Optional multi-user mode. QUIPU_PERSON names who is at this machine (default
+# "me"); QUIPU_ROLE=primary runs the store-wide jobs (curation, verification,
+# skill detection), any other role only its own share (index, capture).
+PERSON = (os.environ.get("QUIPU_PERSON") or "me").strip().lower()
+ROLE = (os.environ.get("QUIPU_ROLE") or "primary").strip().lower()
+
+
+def author_of(meta):
+    """Who a memory was written with. A note without an author tag belongs to the default person."""
+    return (meta.get("metadata_author") or meta.get("author") or "me").strip().lower()
+
+
+def user_md_name(pinned=False):
+    """The default person's profile is USER.md; others get USER.<name>.md."""
+    suffix = ".pinned.md" if pinned else ".md"
+    return ("USER" if PERSON == "me" else "USER.%s" % PERSON) + suffix
+
 
 # ---------------------------------------------------------------- paths
 
 def _project_slug(cwd=None):
     """Claude Code's own naming for a project directory: /home/me/my_app -> -home-me-my-app."""
     cwd = cwd or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+    # Every character that is not a letter or digit becomes "-". Replacing only
+    # "/" matched on a Mac and missed on Windows, where C:\work\my_app is
+    # stored as C--work-my-app.
     return re.sub(r"[^A-Za-z0-9]", "-", os.path.abspath(cwd))
 
 
@@ -293,7 +380,7 @@ class MemoryLock(object):
         deadline = time.time() + self.timeout
         while True:
             try:
-                fcntl.flock(self.fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                flock_nb(self.fh)
                 return self
             except IOError:
                 if time.time() > deadline:
@@ -304,7 +391,7 @@ class MemoryLock(object):
 
     def __exit__(self, *exc):
         if self.fh:
-            fcntl.flock(self.fh, fcntl.LOCK_UN)
+            funlock(self.fh)
             self.fh.close()
             self.fh = None
         return False
@@ -473,7 +560,7 @@ def claude(prompt, model="haiku", timeout=300, system=None):
     env = dict(os.environ)
     env["QUIPU_CHILD"] = "1"
     cmd = [
-        "claude", "-p",
+        shutil.which("claude") or "claude", "-p",
         "--model", model,
         "--output-format", "text",
         # No tools and no MCP servers. The prompt carries transcript text, and
@@ -551,7 +638,7 @@ def rebind(root, state=None):
             if hasattr(mod, attr):
                 setattr(mod, attr, val)
         if hasattr(mod, "USER_MD"):
-            mod.USER_MD = os.path.join(MEM_ROOT, "USER.md")
+            mod.USER_MD = os.path.join(MEM_ROOT, user_md_name())
     return MEM_ROOT, STATE_ROOT
 
 
@@ -568,3 +655,19 @@ def log_line(name, *fields):
             )
     except Exception:
         pass
+
+
+# Subjects the user asked never to be remembered. One regex per line in
+# forget.txt in the memory directory, case ignored. capture.py never writes a
+# memory or fact that matches, and sessions.py never indexes a turn that matches.
+_FORGET = None
+def forgotten(*parts):
+    global _FORGET
+    if _FORGET is None:
+        path = os.path.join(MEM_ROOT, "forget.txt")
+        try:
+            _FORGET = [re.compile(l.strip(), re.I) for l in open(path, encoding="utf-8") if l.strip() and not l.startswith("#")]
+        except OSError:
+            _FORGET = []
+    text = " ".join(str(p or "") for p in parts)
+    return any(p.search(text) for p in _FORGET)

@@ -26,6 +26,10 @@ def main():
         pass
     parts = []
     try:
+        from memlib import PERSON, ROLE
+    except Exception:
+        PERSON, ROLE = "me", "primary"
+    try:
         import profile
         parts.append(profile.context_block())
     except Exception:
@@ -36,7 +40,8 @@ def main():
     # the user promotes or rejects it.
     try:
         import skills
-        waiting = skills.pending()
+        # Skill drafts are detected and promoted on the primary machine only.
+        waiting = skills.pending() if ROLE == "primary" else []
         if waiting:
             lines = ["<skill-drafts-awaiting-review>",
                      "A procedure that keeps recurring was drafted as a skill. Drafts are "

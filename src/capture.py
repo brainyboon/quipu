@@ -34,7 +34,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import recall  # noqa: E402
 from memlib import (  # noqa: E402
-    MEM_ROOT, LLMError, MemoryLock, audit, claude_json, connect, log_line,
+    MEM_ROOT, PERSON, LLMError, MemoryLock, audit, claude_json, connect, log_line,
     read_doc, walk_memory,
 )
 
@@ -297,7 +297,15 @@ def already_have(prop):
     return covered[0] if covered else None
 
 
+
+def _forgotten(*parts):
+    from memlib import forgotten
+    return forgotten(*parts)
+
+
 def write_memory(prop, session_id):
+    if _forgotten(prop.get("name"), prop.get("description"), prop.get("body")):
+        return None, "forgotten (forget.txt)"
     slug, fname = slugify(prop.get("name"), prop.get("type"))
     path = os.path.join(MEM_ROOT, fname)
     if os.path.exists(path):
@@ -320,10 +328,12 @@ def write_memory(prop, session_id):
         "metadata:\n"
         "  type: %s\n"
         "  source: capture\n"
+        "  author: %s\n"
         "---\n\n%s\n" % (
             slug,
             (prop.get("description") or "").replace("\n", " ").strip()[:250],
             prop.get("type") or "project",
+            PERSON,
             body,
         )
     )
@@ -412,7 +422,14 @@ def _same(a, b):
 
 def write_fact(fact, session_date="", session_id=""):
     """Create or update one fact note. Returns (filename, status)."""
+    if _forgotten(*fact.values()):
+        return None, "forgotten (forget.txt)"
     entity = (fact.get("entity") or "").strip()
+    # The default person's facts are filed under "user"; in multi-user mode
+    # another person's facts go under their own name so the two never
+    # overwrite each other's history.
+    if PERSON != "me" and entity.lower() in ("user", "the user"):
+        entity = PERSON
     attribute = (fact.get("attribute") or "").strip()
     value = re.sub(r"\s+", " ", str(fact.get("value") or "")).strip()
     if not entity or not attribute or not value:
@@ -462,6 +479,7 @@ def write_fact(fact, session_date="", session_id=""):
              "  entity: %s" % _key(entity),
              "  attribute: %s" % _key(attribute),
              "  source: capture",
+             "  author: %s" % PERSON,
              "---", "",
              "Current: %s (as of %s)" % (value, when)]
     if evidence:

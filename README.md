@@ -51,8 +51,8 @@ Method, what each change was worth, and how to reproduce it: [bench/](bench/READ
 
 - `python3` on your `PATH` is the only hard requirement; the core is standard
   library only.
-- `numpy` is optional. Install it for that same `python3` and conversation
-  search also ranks by meaning once the background job has run: it downloads a
+- `numpy` is optional. Install it for that same `python3` and both recall and
+  conversation search also rank by meaning once the background job has run: it downloads a
   30 MB static embedding model once and builds the vectors, never inside a
   prompt. Until then, or without numpy, search uses keywords.
 - The offline passes are model calls through `claude -p`, or any
@@ -90,8 +90,10 @@ every 10 min  ->  enrich, embed, curate, verify                 at most 2 fact n
   words someone would actually type to reach each memory, so "am I about to
   break production" finds a note about deploy safety.
 - **Recall** ([`hooks/memory-recall.py`](hooks/memory-recall.py)). Searches the
-  prompt, sharpened by the last few turns. Stays silent on "ok, go ahead", skips
-  machine-generated turns, and never serves the same topic twice in a session.
+  prompt, sharpened by the last few turns. Keywords decide whether to speak at
+  all; keywords and meaning together decide which memories come first. Stays
+  silent on "ok, go ahead", skips machine-generated turns, and never serves the
+  same topic twice in a session.
 - **Conversation search** ([`src/sessions.py`](src/sessions.py),
   [`src/embed.py`](src/embed.py)). Every past turn is indexed. Candidates come
   from keywords and from meaning, gathered wide, fused by rank and cut late.
@@ -138,6 +140,15 @@ mem maintain                     when each background job last ran
 | `QUIPU_FACTS_SCOPE` | `work` | what fact notes may record; `personal` adds family, health and money |
 | `QUIPU_EMBED_MODEL` | `potion-base-8M` | static embedding model for meaning search |
 | `QUIPU_FIND_POOL` | `200` | candidates gathered before ranking |
+| `QUIPU_PYTHON` | `python3` | interpreter `mem` uses; on Windows point it at the real Python, not the Store stub |
+| `QUIPU_PERSON` | `me` | multi-user only: who is at this machine. Leave unset on a single-user install; changing it starts a new profile and labels older notes as the default user's |
+| `QUIPU_ROLE` | `primary` | multi-user only: `primary` runs curation, verification and skill detection; any other value runs only indexing, capture and its own profile |
+
+## Making it forget
+
+Put one pattern per line in `forget.txt` in the memory directory. New memories,
+facts and indexed turns that match are never saved. It does not remove what is
+already stored; delete those notes yourself.
 
 ## Design rules
 

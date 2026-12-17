@@ -57,6 +57,8 @@ about above across along around behind beyond during except inside near onto
 since toward within without anyway besides however instead meanwhile therefore
 lets thats theres whats dont doesnt cant wont isnt arent wasnt werent havent
 really quite rather pretty bunch stuff kind sort lots plenty everything nothing
+try tries trying tried almost better best interesting makes sense hmm haha lol
+once twice works worked working awesome amazing excellent beautiful love
 """.split())
 
 TOKEN_RE = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{1,}")
@@ -72,6 +74,9 @@ DECAY_FLOOR = 0.45         # an old memory dims, it never disappears
 SUPERSEDED_PENALTY = 0.25
 STALE_PENALTY = 0.70
 DEFAULT_FLOOR = 5.0
+MEANING_FLOOR = 0.30           # best meaning match below this: stay quiet
+MEANING_NEAR = 0.75            # meaning-only hits must reach this share of the best
+MEANING_FLOOR_ONE_WORD = 0.50  # a prompt with one informative word must be closer
 
 # Score the few BEST matching terms, not every match. Summing all matches
 # rewards breadth: a memory that happens to contain eight ordinary words beats
@@ -406,8 +411,7 @@ def search(prompt, context="", limit=4, floor=DEFAULT_FLOOR, explain=False):
 
 # --- meaning search over memories ---------------------------------------------
 # Keyword recall stays the hot path: it is what the prompt hook runs, it is gated
-# to stay silent on chit-chat, and it scores 28 of 30 on a battery of real
-# prompts that is not published here.
+# to stay silent on chit-chat, and search_ranked() lets it decide when to speak.
 # search_hybrid() is for callers that ask a question and want an answer rather
 # than silence: `mem ask`, fact lookups, and the benchmark. It adds a second
 # channel ranked by meaning, so a note that says "relocated" answers a question
@@ -554,11 +558,57 @@ def search_hybrid(prompt, context="", limit=4, pool=40, semantic=True, explain=F
             sc *= STALE_PENALTY
         out = dict(it)
         out["score"] = round(sc * 1000.0, 3)
+        if "cos" in rk:
+            out["cos"] = round(rk["cos"], 3)
         if explain:
             out["fused"] = {k: (round(v, 3) if isinstance(v, float) else v) for k, v in rk.items()}
         fused.append(out)
     fused.sort(key=lambda r: -r["score"])
     return fused[:limit]
+
+
+def search_ranked(prompt, context="", limit=4, floor=DEFAULT_FLOOR):
+    """What the prompt hook runs: keywords decide WHETHER to speak, keywords and
+    meaning together decide WHAT to say.
+
+    Keyword ranking alone lost sharpness as the store grew, because a bigger
+    store has more memories sharing a prompt's words. Meaning search alone never
+    stays quiet: it has a nearest neighbour for every prompt. So the keyword
+    floor stays the gate and only the order changes.
+
+    Falls back to plain keyword results when the embedding model or numpy is
+    missing, so a machine without them loses sharpness, not memory.
+    """
+    lex = search(prompt, context=context, limit=limit, floor=floor)
+    if not lex:
+        return []
+    try:
+        pool = search_hybrid(prompt, context=context, limit=40)
+    except Exception:
+        return lex
+    if not pool:
+        return lex
+    # One stray word can clear the keyword floor ("that was quick"). Look at how
+    # close the store comes in meaning, over the whole pool and not just the
+    # winners, and ask for more when the prompt named only one thing.
+    cos = [h["cos"] for h in pool if h.get("cos") is not None]
+    if not cos:
+        return lex            # no meaning index on this machine yet
+    need = MEANING_FLOOR if len(lex[0]["query_terms"]) > 1 else MEANING_FLOOR_ONE_WORD
+    if max(cos) < need:
+        return []
+    # Nearest is not near. In a small store every memory is somebody's neighbour,
+    # so one found by meaning alone must come close to the best match.
+    near = max(cos) * MEANING_NEAR
+    by_word = {h["rel"] for h in search(prompt, context=context, limit=40, floor=floor)}
+    fused = [h for h in pool
+             if h["rel"] in by_word or (h.get("cos") or 0.0) >= near][:limit]
+    # The hook reads the named subject off the first hit to decide a topic was
+    # already served. A hit found by meaning alone carries none, so lend it.
+    for h in fused:
+        if not h.get("query_terms"):
+            h["query_terms"] = lex[0]["query_terms"]
+    return fused
 
 
 def first_sentence(text, cap=230):
@@ -701,8 +751,12 @@ def main():
     if args.cmd in ("query", "explain"):
         build_index()
         t0 = time.time()
-        res = search(" ".join(args.text), context=args.context, limit=args.limit,
-                     floor=args.floor, explain=(args.cmd == "explain"))
+        if args.cmd == "query":
+            res = search_ranked(" ".join(args.text), context=args.context,
+                                limit=args.limit, floor=args.floor)
+        else:
+            res = search(" ".join(args.text), context=args.context, limit=args.limit,
+                         floor=args.floor, explain=True)
         if args.json:
             print(json.dumps(res, indent=2))
         elif args.cmd == "explain":

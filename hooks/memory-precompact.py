@@ -25,6 +25,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.environ.get("CLAUDE_PLUGIN_ROOT") or os.path.dirname(HERE)
 SRC = os.path.join(ROOT, "src")
 LOGDIR = os.path.expanduser(os.environ.get("QUIPU_LOGS", "~/.claude/quipu/logs"))
+sys.path.insert(0, SRC)
+from memlib import detach_kwargs  # noqa: E402
 
 # A window worth mining. Below this there is nothing in the middle to lose.
 MIN_BYTES = 200_000
@@ -56,7 +58,7 @@ def main():
              "--transcript", transcript,
              "--session-id", (session_id or "precompact") + "-precompact"],
             stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-            start_new_session=True, cwd=SRC, env=env)
+            cwd=SRC, env=env, **detach_kwargs())
     except Exception:
         pass
     return 0

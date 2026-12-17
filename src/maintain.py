@@ -27,7 +27,6 @@ Usage:
 """
 
 import argparse
-import fcntl
 import os
 import subprocess
 import sys
@@ -35,9 +34,10 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from memlib import STATE_ROOT, log_line  # noqa: E402
+from memlib import PERSON, ROLE, STATE_ROOT, flock_nb, funlock, log_line  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# The interpreter running this file, whichever one the scheduler launched.
 PY = sys.executable
 STAMPS = os.path.join(STATE_ROOT, "maintain")
 LOCK = os.path.join(STATE_ROOT, "maintain.lock")
@@ -59,6 +59,23 @@ JOBS = [
 ]
 
 
+# A secondary machine (QUIPU_ROLE other than primary) indexes its own sessions
+# and builds its own profile. Curation, verification and skill detection judge
+# the WHOLE store, so they run on the primary only.
+MEMBER_JOBS = {"sessions", "embed", "embeddoc", "enrich", "profile"}
+
+
+def due_jobs():
+    if ROLE == "primary":
+        return JOBS
+    jobs = MEMBER_JOBS
+    if PERSON == "me":
+        # The default person's USER.md is built on the primary only, so no two
+        # machines rewrite it.
+        jobs = jobs - {"profile"}
+    return [j for j in JOBS if j[0] in jobs]
+
+
 def stamp_path(name):
     return os.path.join(STAMPS, name)
 
@@ -70,10 +87,18 @@ def last_ran(name):
         return 0.0
 
 
-def touch(name):
+def touch(name, retry_in=None):
+    """Mark a job as run. A failed job passes retry_in: it comes due again that
+    many seconds from now instead of a whole interval (a weekly job that
+    fails would otherwise wait a full week to retry)."""
     os.makedirs(STAMPS, exist_ok=True)
     with open(stamp_path(name), "w") as fh:
         fh.write(str(int(time.time())))
+    if retry_in is not None:
+        every = next((j[2] for j in JOBS if j[0] == name), None)
+        if every and retry_in < every:
+            t = time.time() - every + retry_in
+            os.utime(stamp_path(name), (t, t))
 
 
 def run_job(name, argv, timeout):
@@ -102,7 +127,7 @@ def run(force_all=False, verbose=True):
     os.makedirs(STATE_ROOT, exist_ok=True)
     lock = open(LOCK, "w")
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        flock_nb(lock)
     except IOError:
         if verbose:
             print("another maintain run is in progress")
@@ -110,20 +135,20 @@ def run(force_all=False, verbose=True):
 
     now = time.time()
     ran = []
-    for name, argv, every, timeout in JOBS:
+    for name, argv, every, timeout in due_jobs():
         if not force_all and now - last_ran(name) < every:
             continue
         ok, note = run_job(name, argv, timeout)
-        touch(name)                         # even on failure: no hot retry loop
+        touch(name, None if ok else 3600)   # a failure retries in an hour, not in a hot loop
         ran.append((name, ok, note))
         if verbose:
             print("  %-9s %s  %s" % (name, "ok " if ok else "FAIL", note))
 
     # Enrichment and re-indexing change what recall sees; fold it in once.
-    if any(n in ("enrich", "curate") for n, _, _ in ran):
+    if any(n in ("enrich", "curate") for n, _, _note in ran):
         run_job("index", ["recall.py", "index"], 120)
 
-    fcntl.flock(lock, fcntl.LOCK_UN)
+    funlock(lock)
     lock.close()
     if verbose and not ran:
         print("nothing due")

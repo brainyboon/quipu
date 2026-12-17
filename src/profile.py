@@ -45,21 +45,25 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import recall  # noqa: E402
 from memlib import (  # noqa: E402
-    MEM_ROOT, LLMError, MemoryLock, audit, claude, claude_json, connect,
-    log_line, read_doc, walk_memory, write_atomic,
+    MEM_ROOT, PERSON, LLMError, MemoryLock, audit, author_of, claude, claude_json,
+    connect, log_line, read_doc, user_md_name, walk_memory, write_atomic,
 )
 
-USER_MD = os.path.join(MEM_ROOT, "USER.md")
+# The default profile is USER.md; in multi-user mode each QUIPU_PERSON gets
+# USER.<name>.md, built only from the rules they gave.
+USER_MD = os.path.join(MEM_ROOT, user_md_name())
 # Lines that survive every rebuild verbatim. The composer is a model and it is
 # not deterministic: in testing two of four rebuilds dropped the rule the user had
 # corrected most often.
 # Anything in this file is written first and never demoted.
-PINNED_MD = os.path.join(MEM_ROOT, "USER.pinned.md")
+PINNED_MD = os.path.join(MEM_ROOT, user_md_name(pinned=True))
 
 # Hermes uses 1,375 chars. A little more, because a user's standing rules are the
 # load-bearing part and cutting them costs more than the tokens save. Still an
 # order of magnitude under the 22KB index file.
 MAX_CHARS = 2000
+# Certainty bar for "the store already says this" on a one-sentence profile line.
+NEAR_COVERED = 18.0
 MAX_LINES = 22
 
 HEADER = """<!-- USER.md - always in context. Bounded at %d chars.
@@ -127,6 +131,13 @@ def demote(entry, reason):
         except Exception:
             pass
         return rel
+    # A near miss is still a duplicate. COVERED_SCORE was measured over full
+    # memory descriptions; a demoted profile line is one sentence, so its true
+    # twin scores lower: in testing, restated copies scored roughly 19 to 27
+    # against the canonical rule they restated. Below the certainty bar the line
+    # is still written, because dropping it would lose it, but it is born
+    # superseded so it never competes with the real rule for a recall slot.
+    near = recall.covered_by(entry["text"], threshold=NEAR_COVERED)
     write_atomic(path, (
         "---\nname: %s\ndescription: %s\nmetadata:\n  type: user\n  source: profile-demotion\n---\n\n"
         "%s\n\nDemoted from USER.md on %s because %s. It was not deleted: it is "
@@ -135,6 +146,21 @@ def demote(entry, reason):
            entry["text"][:190].replace("\n", " "),
            entry["text"], time.strftime("%Y-%m-%d"), reason)
     ))
+    if near:
+        near_rel, near_score = near
+        try:
+            recall.build_index()
+            with MemoryLock():
+                con = connect()
+                con.execute(
+                    "UPDATE doc SET superseded_by=? WHERE rel=? AND superseded_by=''",
+                    (near_rel, fname))
+                audit(con, "duplicate", fname,
+                      "born superseded by %s (score %s): demoted line restates it"
+                      % (near_rel, near_score), "profile")
+                con.commit(); con.close()
+        except Exception:
+            pass
     return fname
 
 
@@ -256,6 +282,8 @@ def source_material(limit=60):
         base = os.path.basename(rel)
         if kind not in ("user", "feedback") and not base.startswith(("user_", "feedback_")):
             continue
+        if author_of(meta) != PERSON:
+            continue
         rows.append((mtime, "### %s\n%s\n%s" % (
             meta.get("name") or base, meta.get("description", ""), body[:700])))
     rows.sort(reverse=True)
@@ -309,7 +337,7 @@ def context_block():
         return ""
     lines = ["<user-profile>",
              "Who you are working with and how. This is always true, unlike a "
-             "retrieved memory. [told] means they said it themselves.", ""]
+             "retrieved memory. [told] means they said it directly.", ""]
     lines += ["- [%s] %s" % (e["tag"], e["text"]) for e in entries]
     lines.append("</user-profile>")
     return "\n".join(lines)

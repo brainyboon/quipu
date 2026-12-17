@@ -28,7 +28,7 @@ if not os.path.isdir(MEMDIR):
     sys.stderr.write("memory-session-end: cannot find src at %s\n" % MEMDIR)
     sys.exit(0)
 sys.path.insert(0, MEMDIR)
-from memlib import LOG_DIR as LOGDIR, STATE_ROOT as STATE  # noqa: E402
+from memlib import LOG_DIR as LOGDIR, ROLE, STATE_ROOT as STATE, detach_kwargs  # noqa: E402
 STAMP = os.path.join(STATE, "last-maintenance")
 
 CURATE_EVERY = 20 * 3600     # once a day is plenty for contradiction sweeps
@@ -58,7 +58,7 @@ def detach(argv, logname):
     env.pop("QUIPU_CHILD", None)
     subprocess.Popen(
         argv, stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-        start_new_session=True, cwd=MEMDIR, env=env,
+        cwd=MEMDIR, env=env, **detach_kwargs()
     )
 
 
@@ -75,8 +75,12 @@ def main():
 
     py = sys.executable
 
-    # Inline: the store must never be left over the loader's cap.
+    # Inline: the store must never be left over the loader's cap. Compaction
+    # rewrites MEMORY.md, so only the primary (QUIPU_ROLE=primary) runs it and
+    # two writers never rewrite the same file.
     try:
+        if ROLE != "primary":
+            raise StopIteration
         subprocess.run([py, os.path.join(MEMDIR, "curate.py"), "compact"],
                        capture_output=True, timeout=30, cwd=MEMDIR)
     except Exception:

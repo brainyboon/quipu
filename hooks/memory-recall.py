@@ -33,7 +33,23 @@ ROOT = os.environ.get("CLAUDE_PLUGIN_ROOT") or os.path.dirname(HERE)
 SRC = os.path.join(ROOT, "src")
 RECALL = os.path.join(SRC, "recall.py")
 sys.path.insert(0, SRC)
-from memlib import LOG_DIR, STATE_ROOT          # noqa: E402
+from memlib import LOG_DIR, MEM_ROOT, PERSON, STATE_ROOT  # noqa: E402
+
+# Profiles are composed from the store and already sit in context at session
+# start; another person's profile describes someone who is not here.
+PROFILE_RE = re.compile(r"^USER(\.[a-z0-9_-]+)?(\.pinned)?\.md$")
+AUTHOR_RE = re.compile(r"^\s*author:\s*([A-Za-z0-9_-]+)\s*$", re.M)
+
+
+def author_of(rel):
+    """Who a memory was written with, from its frontmatter. Notes without an author tag belong to the default person."""
+    try:
+        with open(os.path.join(MEM_ROOT, rel), encoding="utf-8") as fh:
+            head = fh.read(600)
+    except OSError:
+        return "me"
+    m = AUTHOR_RE.search(head.split("\n---", 2)[0] if head.startswith("---") else "")
+    return (m.group(1) if m else "me").lower()
 STATE_DIR = os.path.join(STATE_ROOT, "sessions")
 
 LIMIT = 4
@@ -207,9 +223,14 @@ def main():
         log(session_id, prompt, [], "no-hit")
         return 0
 
-    # Anything well below the best hit for this prompt is filler.
+    # Anything well below the best hit for this prompt is filler. Ranked by
+    # keywords and meaning together, scores are reciprocal ranks: a memory only
+    # one of the two searches found tops out at half the score of one both found,
+    # and those are often the right ones, so that cut sits just under half.
+    # Without a meaning index the scores are plain keyword scores.
+    cut = 0.45 if any("cos" in h for h in hits) else 0.72
     top = max(h.get("score", 0) for h in hits)
-    strong = [h for h in hits if h.get("score", 0) >= top * 0.72]
+    strong = [h for h in hits if h.get("score", 0) >= top * cut]
 
     state_path, seen, served_terms = load_state(session_id)
 
@@ -231,7 +252,7 @@ def main():
     # the rules and context that explain it.
     fresh, n_facts = [], 0
     for h in strong:
-        if h["rel"] in seen:
+        if h["rel"] in seen or PROFILE_RE.match(os.path.basename(h["rel"])):
             continue
         if os.path.basename(h["rel"]).startswith("fact_"):
             if n_facts >= MAX_FACTS:
@@ -257,6 +278,11 @@ def main():
                 note = " [UNVERIFIED: %s]" % flag.split(":", 1)[1].strip()
             else:
                 note = " [STALE: %s]" % flag
+        who = author_of(h["rel"])
+        if who != PERSON:
+            # In multi-user mode a rule belongs to whoever gave it, not to
+            # whoever is typing now; label it.
+            note += " [from %s's sessions]" % ("the default user" if who == "me" else who.capitalize())
         snippet = (h.get("descr") or "").strip() or h.get("body", "")
         snippet = re.sub(r"\s+", " ", snippet)[:230]
         line = "- **%s** (`%s`)%s: %s" % (h["title"], h["rel"], note, snippet)

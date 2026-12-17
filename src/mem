@@ -25,37 +25,40 @@
 #   mem dismiss <id> [--note ..]    close a review item that was not a conflict
 set -euo pipefail
 D="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Override the interpreter with QUIPU_PYTHON (on Windows "python3" can be the
+# Microsoft Store stub).
+PY="${QUIPU_PYTHON:-python3}"
 cmd="${1:-help}"; shift || true
 
 case "$cmd" in
-  ask)    python3 "$D/recall.py" query "$@" ;;
-  said)   python3 "$D/sessions.py" search "$@" ;;
-  find)   python3 "$D/sessions.py" find "$@" ;;
-  facts)  python3 -c "
+  ask)    "$PY" "$D/recall.py" query "$@" ;;
+  said)   "$PY" "$D/sessions.py" search "$@" ;;
+  find)   "$PY" "$D/sessions.py" find "$@" ;;
+  facts)  "$PY" -c "
 import sys, os, glob, json; sys.path.insert(0, '$D')
 from memlib import MEM_ROOT, read_doc
 rows = sorted(glob.glob(os.path.join(MEM_ROOT, 'fact_*.md')), key=os.path.getmtime, reverse=True)
 for p in rows:
     print('-', read_doc(p)[0].get('description', os.path.basename(p)))
 print('%d fact(s)' % len(rows))" ;;
-  who)    python3 "$D/profile.py" show ;;
-  maintain) python3 "$D/maintain.py" "${1:-status}" ;;
-  skill)  python3 "$D/skills.py" "$@" ;;
-  history) python3 "$D/sessions.py" "$@" ;;
-  why)    python3 "$D/recall.py" explain "$@" ;;
-  stats)  python3 "$D/recall.py" stats ;;
-  health) python3 "$D/curate.py" check ;;
-  review) python3 "$D/curate.py" review "$@" ;;
-  audit)  python3 "$D/curate.py" audit "$@" ;;
-  sweep)  python3 "$D/curate.py" run "$@" ;;
-  verify) python3 "$D/verify.py" run "$@" && echo && python3 "$D/verify.py" status ;;
-  claims) python3 "$D/verify.py" show "$@" ;;
-  undo)   python3 "$D/curate.py" undo "$@" ;;
-  resolve) python3 "$D/curate.py" resolve "$@" ;;
-  dismiss) python3 "$D/curate.py" dismiss "$@" ;;
-  learn)  python3 "$D/capture.py" session --transcript "$@" ;;
-  enrich) python3 "$D/enrich.py" run "$@" ;;
-  why-that) python3 -c "
+  who)    "$PY" "$D/profile.py" show ;;
+  maintain) "$PY" "$D/maintain.py" "${1:-status}" ;;
+  skill)  "$PY" "$D/skills.py" "$@" ;;
+  history) "$PY" "$D/sessions.py" "$@" ;;
+  why)    "$PY" "$D/recall.py" explain "$@" ;;
+  stats)  "$PY" "$D/recall.py" stats ;;
+  health) "$PY" "$D/curate.py" check ;;
+  review) "$PY" "$D/curate.py" review "$@" ;;
+  audit)  "$PY" "$D/curate.py" audit "$@" ;;
+  sweep)  "$PY" "$D/curate.py" run "$@" ;;
+  verify) "$PY" "$D/verify.py" run "$@" && echo && "$PY" "$D/verify.py" status ;;
+  claims) "$PY" "$D/verify.py" show "$@" ;;
+  undo)   "$PY" "$D/curate.py" undo "$@" ;;
+  resolve) "$PY" "$D/curate.py" resolve "$@" ;;
+  dismiss) "$PY" "$D/curate.py" dismiss "$@" ;;
+  learn)  "$PY" "$D/capture.py" session --transcript "$@" ;;
+  enrich) "$PY" "$D/enrich.py" run "$@" ;;
+  why-that) "$PY" -c "
 import sys; sys.path.insert(0,'$D')
 from memlib import connect
 import time
@@ -65,7 +68,7 @@ for ts,s_,n,r,ch,pr in connect().execute('SELECT ts,session,nonce,rels,chars,pro
     for x in r.split(','):
         if x: print('     %s' % x)
 " ;;
-  unused) python3 -c "
+  unused) "$PY" -c "
 import sys,time; sys.path.insert(0,'$D')
 from memlib import connect
 d=int('${1:-90}')

@@ -33,12 +33,11 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from memlib import MEM_ROOT, MemoryLock, connect, get_meta, set_meta  # noqa: E402
+from memlib import MEM_ROOT, MemoryLock, connect, forgotten, get_meta, set_meta  # noqa: E402
 
-TRANSCRIPT_DIR = os.environ.get(
-    "QUIPU_TRANSCRIPTS",
-    os.path.dirname(MEM_ROOT),
-)
+# Transcripts sit one level above the store: ~/.claude/projects/<slug>/*.jsonl
+# next to ~/.claude/projects/<slug>/memory/.
+TRANSCRIPT_DIR = os.environ.get("QUIPU_TRANSCRIPTS", os.path.dirname(MEM_ROOT))
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS session (
@@ -167,6 +166,14 @@ def index(all_of_them=False, since_days=None, verbose=True):
             turns = read_turns(path)
             if not turns:
                 continue
+            # A live session is re-read whole every few minutes and its turns get
+            # new ids. Carry each unchanged turn's vector over and drop the rest:
+            # deleting turns alone leaves orphan vectors that grow without bound.
+            con.executescript(TURN_VEC_SCHEMA)
+            kept = {(seq, text): v for seq, text, v in con.execute(
+                "SELECT t.seq, t.text, v.v FROM turn t JOIN turn_vec v ON v.id = t.id "
+                "WHERE t.sid=?", (sid,))}
+            con.execute("DELETE FROM turn_vec WHERE id IN (SELECT id FROM turn WHERE sid=?)", (sid,))
             con.execute("DELETE FROM turn WHERE sid=?", (sid,))
             first = parse_ts(turns[0][1], mtime)
             last = parse_ts(turns[-1][1], mtime)
@@ -179,9 +186,15 @@ def index(all_of_them=False, since_days=None, verbose=True):
                 (sid, path, first, last, len(turns), os.path.getsize(path),
                  opening, mtime))
             for seq, (role, ts, text) in enumerate(turns):
-                con.execute(
+                if forgotten(text):      # forget.txt (memlib.forgotten): never indexed
+                    continue
+                cur = con.execute(
                     "INSERT INTO turn(sid, seq, role, ts, text) VALUES (?,?,?,?,?)",
                     (sid, seq, role, parse_ts(ts, mtime), text))
+                vec = kept.get((seq, text))
+                if vec is not None:
+                    con.execute("INSERT OR REPLACE INTO turn_vec(id, v) VALUES (?, ?)",
+                                (cur.lastrowid, vec))
                 n_turns += 1
             if verbose and i % 50 == 0:
                 print("  %d/%d sessions, %d turns (%.0fs)" % (i, len(todo), n_turns, time.time() - t0))

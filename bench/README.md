@@ -26,6 +26,11 @@ python3 coding_test.py run       # 366 agent runs, about 45 minutes at -j 6
 - **Hindsight's rows** are the numbers its authors published for the same model, not a run of ours.
 - **Measured on the version tagged 1.4.0**, with the picker on, and again with it off (`quipu-picker-off` in the
   results file). The picker-off runs were added later the same day, same version, same setup.
+- **Claude Code's own memory** (`claude-built-in-memory`, 33 conversation bugs, one round). Claude got
+  only the user's side of each conversation, one message at a time, and answered for itself. Then the
+  code was reset and a new session got the bug. Quipu learned from the full recorded conversations,
+  the assistant's side too, mixed with 140 unrelated ones. Sessions were run without a window
+  (`claude -p`), where Claude may save less than in normal use. This arm is not in `coding_test.py`.
 
 ## MemConflict
 

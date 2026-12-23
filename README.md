@@ -3,8 +3,9 @@
 **Your coding agent forgets what you decided. Quipu remembers, and brings it back at the moment it matters.**
 
 On a public test of 61 bugs whose right fix was decided earlier, Claude Code had to be corrected
-**0.84 times per bug without memory and 0.08 with Quipu and its [picker](#the-picker) on**, or 0.42 with
-the picker off, which is how it installs. [The test](#on-61-bugs) and the code to repeat it are here.
+**0.84 times per bug with nothing saved and 0.08 with Quipu and its [picker](#the-picker) on**, or 0.42 with
+the picker off, which is how it installs. It also beat
+[Claude Code's own memory](#on-61-bugs). [The test](#on-61-bugs) and the code to repeat it are here.
 
 Works in Claude Code and Codex, and in Cursor as a beta.
 
@@ -202,6 +203,22 @@ The score is how many times the agent has to be corrected per bug, 5 at most. Lo
 Fixed right the first time: 40% without memory, 64% with the picker off, 92% with it on. With
 it on, one bug took 29 seconds instead of 72, and $0.15 of model use instead of $0.36, because an agent that knows the
 answer does not go looking for it. Claude Sonnet 5, three runs of everything, 549 in all.
+
+**Against Claude Code's own memory.** Claude Code can save notes by itself, and in the rows above
+it had nothing saved. So on the 33 bugs that came from conversations, we first let Claude have
+the conversation, message by message, with only its own memory on, and gave it the bug in a new
+session. One round each:
+
+| corrections per bug, 33 conversation bugs | | right first time |
+| --- | --- | --- |
+| nothing saved | 1.42 | 0% |
+| Claude Code's own memory | 1.21 | 18% |
+| Quipu, picker off (as installed) | 0.70 | 36% |
+| **Quipu, picker on** | **0.09** | **91%** |
+
+Its own memory works when it saves something: 0.38 on those bugs. It saved something in 8 of 33.
+When you state a rule plainly it does better than that. In a small check with a shop's three rules
+for answering customers, it remembered in 4 of 5 tries, and Quipu in 5 of 5.
 
 Read it honestly:
 

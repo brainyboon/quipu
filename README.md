@@ -132,7 +132,7 @@ every 10 min  ->  enrich, embed, curate, verify                 at most 2 fact n
 - **Corrections** ([`src/memlib.py`](src/memlib.py)). When a session learns that
   a note is out of date, a dated line is added under it and recall shows it beside
   the note. The note itself is never rewritten. Until 1.2.0 these went to a review
-  queue. Ours reached 1,494 and nobody had opened it.
+  queue. Ours reached 1,494 with none acted on.
 - **Secrets** ([`src/memlib.py`](src/memlib.py)). Anything shaped like a live key,
   token or password is blanked before a turn or a memory is stored.
 - **Conversation search** ([`src/sessions.py`](src/sessions.py),

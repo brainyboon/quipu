@@ -1,12 +1,12 @@
 {
   "name": "quipu",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Memory for Claude Code, Codex and Cursor that brings back the right decision at the right moment. Captures what a session learned, keeps facts current with a dated history, and reads your git history, with no model on the prompt path.",
   "author": {
-    "name": "Brainy"
+    "name": "Brainy Ron"
   },
-  "homepage": "https://github.com/brainyboon/quipu",
-  "repository": "https://github.com/brainyboon/quipu",
+  "homepage": "https://github.com/brainyron/quipu",
+  "repository": "https://github.com/brainyron/quipu",
   "license": "MIT",
   "hooks": "./hooks/codex.json",
   "skills": "./skills/"

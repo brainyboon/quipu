@@ -14,8 +14,8 @@ Works in Claude Code and Codex, and in Cursor as a beta.
 ## Install
 
 ```
-/plugin marketplace add brainyboon/quipu
-/plugin install quipu@brainyboon
+/plugin marketplace add brainyron/quipu
+/plugin install quipu@brainyron
 ```
 
 That is the whole setup. No account, no API key, no server, no database to run. It
@@ -25,8 +25,8 @@ needs `python3`.
 <summary><b>Codex</b></summary>
 
 ```
-codex plugin marketplace add brainyboon/quipu
-codex plugin add quipu@brainyboon
+codex plugin marketplace add brainyron/quipu
+codex plugin add quipu@brainyron
 ```
 
 Then open Codex, type `/hooks`, and approve Quipu's five entries. Codex runs no hook you have
@@ -37,7 +37,7 @@ not approved.
 <summary><b>Cursor</b> (beta)</summary>
 
 ```
-git clone https://github.com/brainyboon/quipu ~/.quipu
+git clone https://github.com/brainyron/quipu ~/.quipu
 python3 ~/.quipu/install.py cursor
 ```
 
@@ -359,5 +359,5 @@ network, in a throwaway folder.
 Named after the quipu, the Andean knotted cords that held a record without writing a
 word.
 
-MIT. Made at [Brainy](https://brainy.ink). The full story of how it was built and
+MIT. Made by [Brainy Ron](https://github.com/brainyron) at [Brainy](https://brainy.ink). The full story of how it was built and
 measured: [brainy.ink/paper/claude-code-memory-system](https://brainy.ink/paper/claude-code-memory-system).

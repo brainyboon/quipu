@@ -1,7 +1,7 @@
 {
-  "name": "brainyboon",
+  "name": "brainyron",
   "owner": {
-    "name": "Brainy",
+    "name": "Brainy Ron",
     "url": "https://brainy.ink"
   },
   "plugins": [
@@ -9,7 +9,7 @@
       "name": "quipu",
       "source": "./",
       "description": "Memory for Claude Code, Codex and Cursor that brings back the right decision at the right moment. Captures what a session learned, keeps facts current with a dated history, and reads your git history, with no model on the prompt path.",
-      "version": "1.4.0",
+      "version": "1.4.1",
       "category": "productivity",
       "keywords": [
         "memory",
@@ -18,5 +18,5 @@
       ]
     }
   ],
-  "repository": "https://github.com/brainyboon/quipu"
+  "repository": "https://github.com/brainyron/quipu"
 }

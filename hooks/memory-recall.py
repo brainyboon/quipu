@@ -34,6 +34,7 @@ SRC = os.path.join(ROOT, "src")
 RECALL = os.path.join(SRC, "recall.py")
 sys.path.insert(0, SRC)
 from memlib import LOG_DIR, MEM_ROOT, PERSON, STATE_ROOT, redact  # noqa: E402
+import deliver  # noqa: E402
 from recall import relevant_update  # noqa: E402
 
 # Profiles are composed from the store and already sit in context at session
@@ -55,6 +56,7 @@ STATE_DIR = os.path.join(STATE_ROOT, "sessions")
 
 LIMIT = 4
 MAX_FACTS = 2
+SURE_ENOUGH = 0.20           # while the picker is on; below it, wait for the picker
 BUDGET = 1400
 # A single hook's stdout is silently replaced by a stub past ~10,000 chars with
 # no error reported, so stay far under it.
@@ -218,6 +220,11 @@ def main():
     except Exception:
         return 0
 
+    try:
+        import maintain
+        maintain.start_if_idle()
+    except Exception:
+        pass
     raw_prompt = (payload.get("prompt") or "").strip()
     session_id = payload.get("session_id") or "nosession"
     if not raw_prompt or is_machine_turn(raw_prompt):
@@ -228,6 +235,8 @@ def main():
         return 0
 
     context = session_context(payload.get("transcript_path"))
+    turn = deliver.start_turn(session_id, prompt)
+    deliver.start_picker(session_id, turn, prompt, context)
 
     try:
         proc = subprocess.run(
@@ -251,6 +260,12 @@ def main():
     # A hit that carries `useful` has already been judged on its own merit.
     cut = (0.0 if any("useful" in h for h in hits)
            else 0.45 if any("cos" in h for h in hits) else 0.72)
+    if os.path.exists(deliver.PICKER_ON):
+        # A better judge is already reading. Say only what is fairly sure now.
+        hits = [h for h in hits if h.get("useful", 1) >= SURE_ENOUGH]
+        if not hits:
+            log(session_id, prompt, [], "left-to-picker")
+            return 0
     top = max(h.get("score", 0) for h in hits)
     strong = [h for h in hits if h.get("score", 0) >= top * cut]
 

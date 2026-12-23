@@ -8,6 +8,7 @@
 #   mem who                         the always-loaded profile of you
 #   mem maintain                    when did each background job last run, what is due
 #   mem skill pending|promote|reject  skills I drafted, waiting on you
+#   mem picker on|off|status        a small model picks memories in the background
 #   mem why "deploy to production"  the same, with scores and the reason
 #   mem stats                       size, enrichment coverage, flags
 #   mem health                      is MEMORY.md still fully loading?
@@ -20,6 +21,7 @@
 #   mem verify                      check every claim against the real world
 #   mem claims <memory>             what a memory asserts, and whether it holds
 #   mem learn <transcript>          capture memories from a session by hand
+#   mem past [n]                    learn from the last n sessions already on disk
 #   mem undo <file>                 revert a supersession or stale flag
 #   mem resolve <id> [--note ..]    close a review item you acted on
 #   mem dismiss <id> [--note ..]    close a review item that was not a conflict
@@ -44,6 +46,7 @@ print('%d fact(s)' % len(rows))" ;;
   who)    "$PY" "$D/profile.py" show ;;
   maintain) "$PY" "$D/maintain.py" "${1:-status}" ;;
   skill)  "$PY" "$D/skills.py" "$@" ;;
+  picker) "$PY" "$D/picker.py" "${1:-status}" ;;
   history) "$PY" "$D/sessions.py" "$@" ;;
   why)    "$PY" "$D/recall.py" explain "$@" ;;
   stats)  "$PY" "$D/recall.py" stats ;;
@@ -57,6 +60,7 @@ print('%d fact(s)' % len(rows))" ;;
   resolve) "$PY" "$D/curate.py" resolve "$@" ;;
   dismiss) "$PY" "$D/curate.py" dismiss "$@" ;;
   learn)  "$PY" "$D/capture.py" session --transcript "$@" ;;
+  past)   "$PY" "$D/capture.py" past "$@" ;;
   enrich) "$PY" "$D/enrich.py" run "$@" ;;
   why-that) "$PY" -c "
 import sys; sys.path.insert(0,'$D')

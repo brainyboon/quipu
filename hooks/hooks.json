@@ -54,6 +54,17 @@
           }
         ]
       }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/memory-tool.py\"",
+            "timeout": 5
+          }
+        ]
+      }
     ]
   }
 }

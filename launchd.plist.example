@@ -1,8 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Background maintenance for macOS. It runs from launchd, never from a hook:
-     Claude Code kills a hook's process group when the hook exits, so a job started
-     from a hook dies with it.
+<!-- Optional. Quipu starts its own upkeep from a hook. Use this if you would rather
+     have macOS run it on a fixed schedule; with it in place the hook stays quiet.
 
      1. Copy to ~/Library/LaunchAgents/quipu.maintain.plist
      2. Replace every REPLACE_ME

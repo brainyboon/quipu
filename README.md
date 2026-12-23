@@ -1,19 +1,144 @@
 # Quipu
 
-Memory for Claude Code that keeps up when things change.
+**Claude Code forgets what you taught it. Quipu remembers, and brings it back at the moment it matters.**
 
-Claude Code starts every session knowing nothing you told it last week. This
-plugin fixes that without slowing the prompt down. It captures what each session
-learned, keeps facts about people and organisations current with a dated
-history, and puts the right memory in front of the model before it answers.
+![Session 1: the user says money is rounded once, at the end. Session 2, a new session: Claude opens the cart file and the rule is recalled.](assets/demo.gif)
 
-No model runs on the prompt path. Recall is SQLite full-text search plus a small
-static embedding table, so typing stays instant.
+<sub>Drawn from a real run of two sessions, shortened.</sub>
 
-Named after the quipu, the Andean knotted cords that held a record without
-writing a word.
+## Install
+
+```
+/plugin marketplace add brainyboon/quipu
+/plugin install quipu@brainyboon
+```
+
+That is the whole setup. No account, no API key, no server, no database to run. It
+needs `python3`.
+
+**Start with a memory instead of an empty one.** Your old sessions are already on your
+disk. Ask Claude to "run Quipu's `mem past 10`" in your project and it learns from the
+last ten, one model call each.
+
+**What it uses.** Saving and tidying notes are model calls through `claude -p`,
+after a session ends and in the background. On a Claude subscription that is plan
+usage. On an API key it is metered. `QUIPU_BACKGROUND=off` stops the background
+part. There is no telemetry.
+
+## What you get
+
+- **You say it once.** When a session ends, the decisions, traps and standing rules
+  in it become short notes. Most sessions write nothing.
+- **It comes back by itself.** The right notes appear with your message, and again
+  when Claude opens a file one of them is about.
+- **It keeps up when things change.** A new value goes on top with its date, the old
+  one stays below as history.
+- **You never wait for it.** No model runs between you and the answer. Recall takes
+  about a tenth of a second.
+- **It knows when to stay quiet.** "ok, go ahead" gets nothing.
+- **Your notes are plain Markdown on your disk**, in the folder Claude Code already
+  uses. Remove the plugin and they are still there.
+
+## How it compares
+
+The big ones all have a Claude Code plugin now, so the difference is what comes with it.
+
+| | Quipu | [claude-mem](https://github.com/thedotmack/claude-mem) | [mem0](https://github.com/mem0ai/mem0) plugin | [Hindsight](https://github.com/hindsightai/hindsight) plugin |
+| --- | --- | --- | --- | --- |
+| account or key needed | none | none | Mem0 Platform key | depends where memory lives |
+| what runs beside Claude | nothing between jobs | a local worker service | a background worker | their cloud, your server, or a local daemon |
+| where your memory lives | Markdown files on your disk | a SQLite file on your disk | their cloud | their cloud, your server, or your machine |
+| when it saves | session end | through the session | every five exchanges | in the background, and from git history |
+| other agents | no | yes, many | yes | yes, many |
+
+From their own repositories, December 2026. They have far more users, and they work in
+more places. If you move between agents, start with claude-mem or Hindsight. If you
+live in Claude Code and want plain files, no service and no account, this is for you.
+
+## The picker
+
+Finding the right note is the easy half. Choosing it is where memory systems lose. On
+98 real messages, with 14 candidate notes each:
+
+| who chooses | notes shown | useful | messages helped |
+| --- | --- | --- | --- |
+| arithmetic, what runs by default | 252 | 58 (23%) | 39 |
+| **the picker** | 247 | **86 (35%)** | **52** |
+| a perfect choice | 108 | 108 | 54 |
+
+It is off because it is one small model call per message, about 2,300 tokens and 2 to 6
+seconds, in the background. `src/mem picker on` starts it, `off` stops it, and it never
+goes past 300 calls a day (`QUIPU_PICKER_CAP`). One person's notes, graded by one model
+from the same family as the picker, so treat it as a strong hint and not a law.
+
+What we tried and left out: recall after a failed command helped 6% of the time, and
+scoring by names, topics or note type changed nothing.
+
+## How it works
+
+```
+session start      a short profile of you, always loaded
+your message       recall: up to 4 notes, no model
+a file opens       recall: the note about that file
+session end        a model writes down what was worth keeping
+in the background  index, enrich, resolve contradictions, check claims are still true
+```
+
+- **Capture** ([`src/capture.py`](src/capture.py)). At session end a model reads
+  the conversation and writes a memory only when something is worth keeping: a
+  trap, a decision and its reason, a standing rule. Most sessions write nothing.
+- **Facts that track change** ([`src/capture.py`](src/capture.py)). A durable
+  fact about a person or organisation is written once and updated when it
+  changes. The new value goes on top with the day it started, and every old
+  value stays below with its dates. By default it keeps to work: where someone
+  is based, their role, their standing preferences. The prompt keeps health,
+  family and money out unless you set `QUIPU_FACTS_SCOPE=personal`.
+- **Enrichment** ([`src/enrich.py`](src/enrich.py)). An offline pass writes the
+  words someone would actually type to reach each memory, so "am I about to
+  break production" finds a note about deploy safety.
+- **Recall** ([`hooks/memory-recall.py`](hooks/memory-recall.py)). Searches the
+  prompt, sharpened by the last few turns. Keywords decide whether to speak at
+  all; keywords and meaning together decide which memories come first. Once a
+  store passes 200 notes, a message longer than a dozen words goes through one
+  more step: a small arithmetic score, no model, for whether each note would
+  actually help, which also weighs how old it is. Stays silent on "ok, go ahead",
+  skips scripts and machine-generated turns, and never serves the same topic
+  twice in a session.
+- **Recall when a file is opened** ([`src/deliver.py`](src/deliver.py)). When
+  Claude opens or edits a file that a note names, the note appears right there. At
+  most one per file and four per session, and only when the note is really about
+  that file. Costs about 40 ms per tool call.
+- **The picker, off by default** ([`src/picker.py`](src/picker.py)). A small model
+  reads the 14 best candidates in the background and its picks arrive with the
+  next tool call, so you never wait for it. See [below](#the-picker).
+- **Corrections** ([`src/memlib.py`](src/memlib.py)). When a session learns that
+  a note is out of date, a dated line is added under it and recall shows it beside
+  the note. The note itself is never rewritten. Until 1.2.0 these went to a review
+  queue. Ours reached 1,494 with none acted on.
+- **Secrets** ([`src/memlib.py`](src/memlib.py)). Anything shaped like a live key,
+  token or password is blanked before a turn or a memory is stored.
+- **Conversation search** ([`src/sessions.py`](src/sessions.py),
+  [`src/embed.py`](src/embed.py)). Every past turn is indexed. Candidates come
+  from keywords and from meaning, gathered wide, fused by rank and cut late.
+- **The 200-line limit** ([`src/curate.py`](src/curate.py)). Claude Code loads only
+  the first 200 lines or 25 KB of `MEMORY.md`, and what falls off is the newest
+  part. When the file gets close, plain pointers that recall already brings up by
+  itself move to `_index/more-rules.md`. Lines marked HARD stay.
+- **Curation** ([`src/curate.py`](src/curate.py)). Contradictions are resolved by
+  superseding, never deleting. Every decision is logged and one command undoes it.
+- **Verification** ([`src/verify.py`](src/verify.py)). A memory is a set of
+  claims. The paths, branches, pull requests and cloud resources it names get
+  probed, and a memory that stopped being true is labelled when it surfaces. A
+  URL that times out can never mark a memory false.
+- **Profile** ([`src/profile.py`](src/profile.py)). A short `USER.md` with the
+  rules that matter on most tasks, always in context. When it overflows, the
+  weakest line moves into searchable memory instead of the write failing.
+- **Skills** ([`src/skills.py`](src/skills.py)). A procedure that recurs across
+  sessions is drafted as a skill and stays inert until you promote it.
 
 ## Results
+
+### On a public benchmark
 
 Graded on [MemConflict](https://github.com/EngTurtle/hermes-memconflict), a
 benchmark of simulated users whose facts change over time, where a wrong answer
@@ -74,86 +199,6 @@ Upkeep, on the same laptop:
 | checking for notes to embed, per run | 41 s | 0.1 s |
 | reading context before each prompt, 1.8 GB session | 1.9 s and 1.2 GB of memory | 0.02 s |
 
-## Install
-
-```
-/plugin marketplace add brainyboon/quipu
-/plugin install quipu@brainyboon
-```
-
-- `python3` on your `PATH` is the only hard requirement; the core is standard
-  library only.
-- `numpy` is optional. Install it for that same `python3` and both recall and
-  conversation search also rank by meaning once the background job has run: it downloads a
-  30 MB static embedding model once and builds the vectors, never inside a
-  prompt. Until then, or without numpy, search uses keywords.
-- The offline passes are model calls through `claude -p`, or any
-  OpenAI-compatible endpoint you point `QUIPU_LLM_BASE_URL` at. They run at each
-  session end, as new memories arrive, and in a daily curation sweep of up to a
-  few dozen calls. On a Claude subscription that is plan usage; on an API key it
-  is metered spend.
-
-Memories live where Claude Code already keeps them:
-`~/.claude/projects/<project>/memory/`.
-
-Background jobs run from launchd or cron every ten minutes, never from a hook,
-because Claude Code kills a hook's process group when the hook exits. Each job
-decides for itself whether it is due. See [`launchd.plist.example`](launchd.plist.example).
-
-## How it works
-
-```
-                  OFFLINE (a model is allowed)          EVERY PROMPT (no model)
-session start ->  small always-loaded user profile
-session end   ->  capture memories and fact notes       recall: up to 4 memories,
-every 10 min  ->  enrich, embed, curate, verify                 at most 2 fact notes
-```
-
-- **Capture** ([`src/capture.py`](src/capture.py)). At session end a model reads
-  the conversation and writes a memory only when something is worth keeping: a
-  trap, a decision and its reason, a standing rule. Most sessions write nothing.
-- **Facts that track change** ([`src/capture.py`](src/capture.py)). A durable
-  fact about a person or organisation is written once and updated when it
-  changes. The new value goes on top with the day it started, and every old
-  value stays below with its dates. By default it keeps to work: where someone
-  is based, their role, their standing preferences. The prompt keeps health,
-  family and money out unless you set `QUIPU_FACTS_SCOPE=personal`.
-- **Enrichment** ([`src/enrich.py`](src/enrich.py)). An offline pass writes the
-  words someone would actually type to reach each memory, so "am I about to
-  break production" finds a note about deploy safety.
-- **Recall** ([`hooks/memory-recall.py`](hooks/memory-recall.py)). Searches the
-  prompt, sharpened by the last few turns. Keywords decide whether to speak at
-  all; keywords and meaning together decide which memories come first. Once a
-  store passes 200 notes, a message longer than a dozen words goes through one
-  more step: a small arithmetic score, no model, for whether each note would
-  actually help, which also weighs how old it is. Stays silent on "ok, go ahead",
-  skips scripts and machine-generated turns, and never serves the same topic
-  twice in a session.
-- **Corrections** ([`src/memlib.py`](src/memlib.py)). When a session learns that
-  a note is out of date, a dated line is added under it and recall shows it beside
-  the note. The note itself is never rewritten. Until 1.2.0 these went to a review
-  queue. Ours reached 1,494 with none acted on.
-- **Secrets** ([`src/memlib.py`](src/memlib.py)). Anything shaped like a live key,
-  token or password is blanked before a turn or a memory is stored.
-- **Conversation search** ([`src/sessions.py`](src/sessions.py),
-  [`src/embed.py`](src/embed.py)). Every past turn is indexed. Candidates come
-  from keywords and from meaning, gathered wide, fused by rank and cut late.
-- **The 200-line limit** ([`src/curate.py`](src/curate.py)). Claude Code loads only
-  the first 200 lines or 25 KB of `MEMORY.md`, and what falls off is the newest
-  part. When the file gets close, plain pointers that recall already brings up by
-  itself move to `_index/more-rules.md`. Lines marked HARD stay.
-- **Curation** ([`src/curate.py`](src/curate.py)). Contradictions are resolved by
-  superseding, never deleting. Every decision is logged and one command undoes it.
-- **Verification** ([`src/verify.py`](src/verify.py)). A memory is a set of
-  claims. The paths, branches, pull requests and cloud resources it names get
-  probed, and a memory that stopped being true is labelled when it surfaces. A
-  URL that times out can never mark a memory false.
-- **Profile** ([`src/profile.py`](src/profile.py)). A short `USER.md` with the
-  rules that matter on most tasks, always in context. When it overflows, the
-  weakest line moves into searchable memory instead of the write failing.
-- **Skills** ([`src/skills.py`](src/skills.py)). A procedure that recurs across
-  sessions is drafted as a skill and stays inert until you promote it.
-
 ## Commands
 
 `src/mem` is the one entry point.
@@ -168,6 +213,8 @@ mem who                          the always-loaded profile
 mem stats | mem health           store size, enrichment coverage, index integrity
 mem review                       what needs a human decision
 mem verify                       check every claim against the real world
+mem past 10                      learn from the last ten sessions already on disk
+mem picker on|off|status         the background picker
 mem undo <file>                  revert a supersession or a stale flag
 mem maintain                     when each background job last ran
 ```
@@ -182,12 +229,21 @@ mem maintain                     when each background job last ran
 | `QUIPU_LOGS` | `~/.claude/quipu/logs` | logs |
 | `QUIPU_LLM_BASE_URL` | unset, uses `claude -p` | OpenAI-compatible endpoint for the offline passes |
 | `QUIPU_LLM_MODEL` | `qwen3.5-4b` | model name at that endpoint |
+| `QUIPU_BACKGROUND` | `on` | `off` stops upkeep from starting itself; use it if you prefer a scheduler |
+| `QUIPU_PICKER_CAP` | `300` | most picker calls in one day |
+| `QUIPU_PICKER_MODEL` | `haiku` | model the picker uses |
 | `QUIPU_FACTS_SCOPE` | `work` | what fact notes may record; `personal` adds family, health and money |
 | `QUIPU_EMBED_MODEL` | `potion-base-8M` | static embedding model for meaning search |
 | `QUIPU_FIND_POOL` | `200` | candidates gathered before ranking |
 | `QUIPU_PYTHON` | `python3` | interpreter `mem` uses; on Windows point it at the real Python, not the Store stub |
 | `QUIPU_PERSON` | `me` | multi-user only: who is at this machine. Leave unset on a single-user install; changing it starts a new profile and labels older notes as the default user's |
 | `QUIPU_ROLE` | `primary` | multi-user only: `primary` runs curation, verification and skill detection; any other value runs only indexing, capture and its own profile |
+
+`numpy` is optional. With it, search also ranks by meaning: the background job
+downloads a 30 MB embedding model once. Without it, search uses keywords.
+
+Upkeep starts itself from a hook when none has run for 15 minutes. If you would rather
+use launchd or cron, see [`launchd.plist.example`](launchd.plist.example).
 
 ## Making it forget
 
@@ -214,6 +270,9 @@ network, in a throwaway folder.
 6. **A queue nobody reads is a bug.** Settle it safely or do not raise it.
 
 ## License
+
+Named after the quipu, the Andean knotted cords that held a record without writing a
+word.
 
 MIT. Made at [Brainy](https://brainy.ink). The full story of how it was built and
 measured: [brainy.ink/paper/claude-code-memory-system](https://brainy.ink/paper/claude-code-memory-system).

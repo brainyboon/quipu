@@ -1,6 +1,6 @@
 ---
 name: memory
-description: Ask, inspect, correct and maintain the memory store. Use whenever the user asks what we know about something, why a memory surfaced, what memory got something wrong, whether a remembered fact is still true, or wants to fix, retire, or verify a memory. Also use for "what do you remember about X", "is that still true", "that's wrong, fix the memory", "what's stale", "run the memory sweep", "why did you recall that". Triggers on any doubt about whether stored context is current.
+description: Ask, inspect, correct and maintain the memory store. Use whenever the user asks what we know about something, why a memory surfaced, what memory got something wrong, whether a remembered fact is still true, or wants to fix, retire, or verify a memory. Also use for "what do you remember about X", "is that still true", "that's wrong, fix the memory", "what's stale", "run the memory sweep", "why did you recall that", "learn from my old sessions", "turn the picker on or off". Triggers on any doubt about whether stored context is current.
 ---
 
 # Memory
@@ -117,6 +117,16 @@ $MEM log 30     # what fired on recent prompts, and what it pulled
 `health` matters more than it looks. The auto-memory loader reads only the first
 200 lines or 25,000 bytes of the index file, whichever comes first, and the
 warning is easy to miss. Everything past that point silently never loads.
+
+## Learning from old sessions, and the picker
+
+```bash
+$MEM past 10        # learn from the last ten sessions on disk, one model call each
+$MEM picker status  # is the background picker on, and how many calls today
+$MEM picker on      # one small model call per message; `off` stops it
+```
+
+Both spend model usage. Run them when the user asks, never on your own initiative.
 
 ## If recall is noisy or silent
 

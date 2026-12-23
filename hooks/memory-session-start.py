@@ -24,6 +24,11 @@ def main():
         json.load(sys.stdin)
     except Exception:
         pass
+    try:
+        import maintain
+        maintain.start_if_idle()
+    except Exception:
+        pass
     parts = []
     try:
         from memlib import PERSON, ROLE

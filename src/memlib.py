@@ -297,6 +297,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS claim_uniq ON claim(hash, probe, args);
 -- (anthropics/claude-code#12151), and a single hook's output is replaced by a
 -- stub past ~10,000 chars with no error. A nonce written here and echoed in the
 -- block is the only way to know the context actually landed.
+-- Which files a memory names. Opening one of them is a moment to recall it.
+CREATE TABLE IF NOT EXISTS file_ref (
+  base TEXT NOT NULL,
+  path TEXT NOT NULL,
+  rel  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS file_ref_base ON file_ref(base);
+CREATE INDEX IF NOT EXISTS file_ref_rel ON file_ref(rel);
+
 CREATE TABLE IF NOT EXISTS injection (
   id      INTEGER PRIMARY KEY,
   ts      REAL NOT NULL,

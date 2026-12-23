@@ -15,9 +15,12 @@ TMP = tempfile.mkdtemp(prefix="memtest-")
 os.environ["QUIPU_TRANSCRIPTS"] = os.path.join(TMP, "logs")
 os.makedirs(os.environ["QUIPU_TRANSCRIPTS"])
 sys.path.insert(0, os.path.join(HERE, "..", "src"))
-import capture, curate, memlib, recall, sessions  # noqa: E402,E401
+import capture, curate, deliver, maintain, memlib, picker, recall, sessions  # noqa: E402,E401
 
 ROOT, _ = memlib.rebind(os.path.join(TMP, "memory"), os.path.join(TMP, "state"))
+deliver.MEM_ROOT, deliver.SESSIONS = ROOT, os.path.join(TMP, "state", "sessions")
+deliver.PICKER_ON = os.path.join(TMP, "state", "picker.on")
+maintain.STAMPS = os.path.join(TMP, "state", "maintain")
 LOG = os.path.join(os.environ["QUIPU_TRANSCRIPTS"], "s1.jsonl")
 
 
@@ -131,6 +134,102 @@ class Index(unittest.TestCase):
         recall.build_index(force=True)
         self.assertEqual(got, snap())
         self.assertNotIn("project_a.md", [r[0] for r in got])
+
+
+class MidWork(unittest.TestCase):
+    """Recall after a tool call: a file was opened, or the picker answered."""
+
+    def setUp(self):
+        note("feedback_checkout.md", "Checkout totals are rounded once, at the end",
+             "The rounding lives in `web/cart/totals.ts`.")
+        note("project_many.md", "Release notes for the spring launch",
+             "Touched a.ts, b.ts, c.ts, web/cart/other.ts and d.ts.")
+        recall.build_index()
+
+    def say(self, sid, tool, **args):
+        return deliver.after_tool(sid, tool, args)
+
+    def test_opening_a_named_file(self):
+        deliver.start_turn("f1", "fix the rounding in checkout")
+        self.assertEqual(self.say("f1", "Read", file_path="/repo/web/cart/nothing.ts"), "")
+        self.assertEqual(self.say("f1", "Read", file_path="/repo/b.ts"), "", "a mention is not enough")
+        out = self.say("f1", "Edit", file_path="/repo/web/cart/totals.ts")
+        self.assertIn("feedback_checkout.md", out)
+        self.assertEqual(self.say("f1", "Read", file_path="/other/web/cart/totals.ts"), "", "once a session")
+        self.assertEqual(self.say("f3", "Bash", command="cat web/cart/totals.ts m/feedback_checkout.md"), "",
+                         "already opening that note")
+        self.assertIn("feedback_checkout.md", self.say("f2", "Bash", command="cat web/cart/totals.ts | head"))
+
+    def test_picks_arrive_once_and_only_for_their_message(self):
+        job = {"session": "p1", "prompt": "please round the checkout totals properly", "context": ""}
+        cands = [c["rel"] for c in recall.candidates(job["prompt"])]
+        k = cands.index("feedback_checkout.md")
+        job["turn"] = deliver.start_turn("p1", job["prompt"])
+        asked = []
+        picker.run(job, model=lambda q: asked.append(q) or 'Sure: {"pick": [%d, 99, "x", %d]}' % (k, k))
+        self.assertIn("feedback_checkout.md", asked[0])
+        out = self.say("p1", "Grep", pattern="x")
+        self.assertEqual(out.count("feedback_checkout.md"), 1)
+        self.assertEqual(self.say("p1", "Grep", pattern="x"), "")
+        job["session"], job["turn"] = "p2", deliver.start_turn("p2", job["prompt"])
+        picker.run(job, model=lambda q: '{"pick": [%d]}' % k)
+        deliver.start_turn("p2", "something else entirely")
+        self.assertEqual(self.say("p2", "Grep", pattern="x"), "", "an answer to an older message")
+
+    def test_picker_stays_off_and_stays_capped(self):
+        real, started = deliver.subprocess.Popen, []
+        deliver.subprocess.Popen = lambda *a, **k: started.append(a)
+        try:
+            deliver.start_picker("p3", "t", "a message with plenty of words in it", "")
+        finally:
+            deliver.subprocess.Popen = real
+        self.assertEqual(started, [], "off until someone switches it on")
+        cap, picker.DAILY_CAP = picker.DAILY_CAP, 0
+        try:
+            self.assertFalse(picker.spend())
+        finally:
+            picker.DAILY_CAP = cap
+        for junk in ("", "no json", '{"pick": "all"}', '{"pick": [true, -1, 50]}'):
+            self.assertEqual(picker.parse(junk, 5), [])
+
+
+class Background(unittest.TestCase):
+    def test_upkeep_starts_itself_once(self):
+        real, started = maintain.subprocess.Popen, []
+        maintain.subprocess.Popen = lambda *a, **k: started.append(k["env"])
+        key = "QUIPU_BACKGROUND"
+        try:
+            os.environ[key] = "off"
+            self.assertFalse(maintain.start_if_idle())
+            del os.environ[key]
+            self.assertTrue(maintain.start_if_idle())
+            self.assertFalse(maintain.start_if_idle(), "a recent pass means nothing to start")
+        finally:
+            maintain.subprocess.Popen = real
+            os.environ.pop(key, None)
+        self.assertEqual(len(started), 1)
+
+
+class PastSessions(unittest.TestCase):
+    def test_an_old_session_never_overrides_a_newer_fact(self):
+        fact = {"entity": "Globex", "attribute": "plan", "value": "the yearly plan"}
+        rel, status = capture.write_fact(fact, session_date="2026-05-01")
+        self.assertEqual(status, "new")
+        old = capture.write_fact(dict(fact, value="the monthly plan"), session_date="2026-02-01")
+        self.assertEqual(old[1], "older than what is known")
+        self.assertIn("yearly", open(os.path.join(ROOT, rel)).read())
+
+    def test_picks_real_unlearned_sessions(self):
+        folder = os.path.join(TMP, "transcripts")
+        os.makedirs(folder)
+        for i, (name, entry) in enumerate((("a", "cli"), ("b", "sdk-cli"), ("c", "cli"))):
+            with open(os.path.join(folder, name + ".jsonl"), "w") as fh:
+                for k in range(6):
+                    fh.write(json.dumps({"type": "user", "entrypoint": entry, "message": {
+                        "content": "a long enough line of real conversation " * 8}}) + "\n")
+            os.utime(fh.name, (1000 + i, 1000 + i))
+        got = [os.path.basename(p) for p in capture.past_sessions(folder, {"c"}, 5)]
+        self.assertEqual(got, ["a.jsonl"])
 
 
 class IndexFile(unittest.TestCase):

@@ -114,7 +114,7 @@ def store_signature():
     return h.hexdigest()
 
 
-INDEX_FORMAT = "4"          # bump when chunking or the columns change
+INDEX_FORMAT = "5"          # bump when chunking or the columns change
 
 
 def _doc_sig(mtime, size, enriched_at):
@@ -134,6 +134,19 @@ def noted_on(raw, mtime):
         return min(time.time(), time.mktime(time.strptime(max(days), "%Y-%m-%d")) + 43200)
     except (ValueError, OverflowError):
         return mtime
+
+
+FILE_RE = re.compile(
+    r"(?<![\w/.-])((?:[\w.@~-]+/|/)*[\w.@-]+\."
+    r"(?:tsx?|jsx?|mjs|cjs|py|sh|json|css|html|sql|swift|ya?ml|toml|plist|go|rs|rb|java|kt|php|c|h|cpp))"
+    r"(?![\w-])")
+
+
+def files_named(raw, rel):
+    """The files a memory talks about. Pointer maps name everything, so not them."""
+    if rel.startswith("_index/") or "/" not in rel and not rel[:1].islower():
+        return []
+    return sorted(set(FILE_RE.findall(raw)))
 
 
 def build_index(force=False, verbose=False):
@@ -180,6 +193,9 @@ def build_index(force=False, verbose=False):
             )
             doc_id = con.execute("SELECT id FROM doc WHERE rel=?", (rel,)).fetchone()[0]
             con.execute("DELETE FROM chunk WHERE rel=?", (rel,))
+            con.execute("DELETE FROM file_ref WHERE rel=?", (rel,))
+            con.executemany("INSERT INTO file_ref(base, path, rel) VALUES (?,?,?)",
+                            [(os.path.basename(p), p, rel) for p in files_named(raw, rel)])
             n_docs += 1
 
             row = con.execute(
@@ -203,6 +219,7 @@ def build_index(force=False, verbose=False):
             gone = [(r,) for r in old if r not in live]
             con.executemany("DELETE FROM chunk WHERE rel=?", gone)
             con.executemany("DELETE FROM doc WHERE rel=?", gone)
+            con.executemany("DELETE FROM file_ref WHERE rel=?", gone)
 
         set_meta(con, "index_sig", want)
         set_meta(con, "index_built", time.time())
@@ -673,8 +690,29 @@ USEFUL_STORE = 200         # term rarity means little in a store smaller than th
 
 def pick_useful(prompt, context, terms, floor, pool):
     """Candidates ranked by how likely each is to help, or None if it cannot say."""
+    if len(set(prompt.lower().split())) <= USEFUL_WORDS:
+        return None
+    scored = score_useful(prompt, context, terms, pool)
+    return None if scored is None else [h for h in scored if h["useful"] >= USEFUL_MIN]
+
+
+def candidates(prompt, context="", limit=14):
+    """The best guesses for one message, weak ones included, for a picker that
+    reads them (see picker.py). Nothing here has been judged worth showing."""
+    lex = search(prompt, context=context, limit=limit)
+    if not lex:
+        return []
+    try:
+        pool = search_hybrid(prompt, context=context, limit=40)
+        scored = score_useful(prompt, context, lex[0]["query_terms"], pool) if pool else None
+    except Exception:
+        scored = pool = None
+    return (scored or pool or lex)[:limit]
+
+
+def score_useful(prompt, context, terms, pool):
     E = _embed_mod()
-    if E is None or len(set(prompt.lower().split())) <= USEFUL_WORDS:
+    if E is None:
         return None
     import numpy as np
     lex = search(prompt, context=context, limit=12, floor=0.0)
@@ -716,8 +754,6 @@ def pick_useful(prompt, context, terms, floor, pool):
         p = 1.0 / (1.0 + math.exp(-z))
         if h.get("superseded_by"):
             p *= SUPERSEDED_PENALTY
-        if p < USEFUL_MIN:
-            continue
         item = dict(h, useful=round(p, 3), score=round(100 * p, 2))
         item["query_terms"] = h.get("query_terms") or list(terms)
         out.append(item)

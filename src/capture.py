@@ -34,8 +34,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import recall  # noqa: E402
 from memlib import (  # noqa: E402
-    MEM_ROOT, PERSON, UPDATES_HEAD, LLMError, MemoryLock, add_update, audit, claude_json, connect, log_line,
-    read_doc, redact, split_updates, walk_memory,
+    MEM_ROOT, PERSON, UPDATES_HEAD, LLMError, MemoryLock, add_update, audit, claude_json, connect, get_meta,
+    log_line, read_doc, redact, set_meta, split_updates, walk_memory,
 )
 
 MAX_NEW = 3
@@ -459,6 +459,9 @@ def write_fact(fact, session_date="", session_id=""):
         # "last confirmed" date changed its content, which re-triggered every
         # downstream pass that keys on content, for no new information.
         return fname, "confirmed"
+    elif cur and as_of and when < as_of[:10]:
+        # Learned late from an old session: it cannot replace what came after it.
+        return fname, "older than what is known"
     else:
         status = "changed" if cur else "new"
         history = [(when, value)] + (history or ([(as_of, cur)] if cur else []))
@@ -538,7 +541,7 @@ def propose(text, n_turns, model="haiku"):
     return propose_all(text, n_turns, model=model)[0]
 
 
-def run(transcript_path, session_id="", model="haiku", dry=False, verbose=True):
+def run(transcript_path, session_id="", model="haiku", dry=False, verbose=True, session_date=""):
     text, n_turns = read_session(transcript_path)
     if n_turns < MIN_TURNS or len(text) < MIN_CHARS:
         if verbose:
@@ -546,7 +549,7 @@ def run(transcript_path, session_id="", model="haiku", dry=False, verbose=True):
         return []
 
     try:
-        props, facts = propose_all(text, n_turns, model=model)
+        props, facts = propose_all(text, n_turns, model=model, session_date=session_date)
     except LLMError as exc:
         log_line("memory-capture.log", "ERROR", (session_id or "?")[:8], str(exc)[:200])
         if verbose:
@@ -558,7 +561,7 @@ def run(transcript_path, session_id="", model="haiku", dry=False, verbose=True):
         with MemoryLock():
             con = connect()
             for f in facts:
-                fname, status = write_fact(f, session_id=session_id)
+                fname, status = write_fact(f, session_date=session_date, session_id=session_id)
                 if fname and status in ("new", "changed", "confirmed"):
                     audit(con, "fact-" + status, fname,
                           ("%s = %s" % (f.get("attribute"), f.get("value")))[:200], "capture")
@@ -628,6 +631,55 @@ def run(transcript_path, session_id="", model="haiku", dry=False, verbose=True):
     return written
 
 
+def past_sessions(folder, done, limit):
+    """Your own newest sessions not learned from yet. Scripts' sessions are not yours."""
+    out = []
+    try:
+        names = [n for n in os.listdir(folder) if n.endswith(".jsonl")]
+    except OSError:
+        return []
+    for name in sorted(names, key=lambda n: -os.path.getmtime(os.path.join(folder, n))):
+        path = os.path.join(folder, name)
+        if name[:-6] in done:
+            continue
+        with open(path, encoding="utf-8", errors="ignore") as fh:
+            head = fh.read(20000)
+        if '"entrypoint":"sdk' in head.replace(" ", ""):
+            continue
+        text, n_turns = read_session(path)
+        if n_turns >= MIN_TURNS and len(text) >= MIN_CHARS:
+            out.append(path)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def learn_past(limit, model="haiku"):
+    """Start with a memory instead of an empty one: read sessions already on disk.
+
+    Only when asked, because it is one model call per session. Oldest first, each
+    dated to its own day, so what changed later still wins.
+    """
+    import sessions
+    con = connect()
+    done = set((get_meta(con, "learned_past") or "").split())
+    con.close()
+    todo = past_sessions(sessions.TRANSCRIPT_DIR, done, limit)[::-1]
+    print("%d past session(s) to learn from, one model call each" % len(todo))
+    for i, path in enumerate(todo, 1):
+        day = time.strftime("%Y-%m-%d", time.localtime(os.path.getmtime(path)))
+        sid = os.path.basename(path)[:-6]
+        print("[%d/%d] %s" % (i, len(todo), day), flush=True)
+        run(path, sid, model=model, session_date=day)
+        done.add(sid)
+        with MemoryLock():
+            con = connect()
+            set_meta(con, "learned_past", " ".join(sorted(done)))
+            con.commit()
+            con.close()
+    return len(todo)
+
+
 def main():
     ap = argparse.ArgumentParser(prog="capture.py")
     sub = ap.add_subparsers(dest="cmd")
@@ -638,11 +690,18 @@ def main():
     p.add_argument("--model", default="haiku")
     p.add_argument("--dry-run", action="store_true")
 
+    p = sub.add_parser("past", help="learn from sessions already on disk")
+    p.add_argument("limit", nargs="?", type=int, default=10)
+
     sub.add_parser("pending")
     args = ap.parse_args()
 
     if args.cmd == "session":
         run(args.transcript, args.session_id, model=args.model, dry=args.dry_run)
+        return 0
+
+    if args.cmd == "past":
+        learn_past(args.limit)
         return 0
 
     if args.cmd == "pending":

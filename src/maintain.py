@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-maintain.py - the maintenance driver. Runs from launchd, never from a hook.
+maintain.py - the maintenance driver. A scheduler runs it, or a hook starts it detached.
 
 WHY THIS EXISTS. For nine days every background job was dead and nobody noticed.
 The session-end hook launched them as detached children, and Claude Code kills
@@ -34,7 +34,9 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from memlib import PERSON, ROLE, STATE_ROOT, flock_nb, funlock, log_line  # noqa: E402
+from memlib import (  # noqa: E402
+    MEM_ROOT, PERSON, ROLE, STATE_ROOT, detach_kwargs, flock_nb, funlock, log_line,
+)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # The interpreter running this file, whichever one the scheduler launched.
@@ -74,6 +76,25 @@ def due_jobs():
         # machines rewrite it.
         jobs = jobs - {"profile"}
     return [j for j in JOBS if j[0] in jobs]
+
+
+def start_if_idle():
+    """Start a run from a hook when nothing has run one lately. Returns at once.
+
+    With a scheduler (launchd, cron) this never fires: the scheduler's last pass
+    is always recent. Without one it IS the scheduler, so a fresh install needs
+    no setup. The child gets its own session, which is what the nine dead days
+    in the note above were missing: it outlives the hook that started it.
+    """
+    if os.environ.get("QUIPU_BACKGROUND", "on").lower() in ("off", "0", "no"):
+        return False
+    if time.time() - last_ran("_pass") < 15 * 60:
+        return False
+    touch("_pass")                      # two windows opening at once start one run
+    subprocess.Popen([PY, os.path.join(HERE, "maintain.py"), "run"],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     cwd=HERE, env=dict(os.environ, QUIPU_ROOT=MEM_ROOT), **detach_kwargs())
+    return True
 
 
 def stamp_path(name):
@@ -134,6 +155,7 @@ def run(force_all=False, verbose=True):
         return 0
 
     now = time.time()
+    touch("_pass")
     ran = []
     for name, argv, every, timeout in due_jobs():
         if not force_all and now - last_ran(name) < every:

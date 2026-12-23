@@ -24,6 +24,7 @@ Usage:
 """
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -33,7 +34,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from memlib import MEM_ROOT, MemoryLock, connect, forgotten, get_meta, set_meta  # noqa: E402
+from memlib import MEM_ROOT, MemoryLock, connect, forgotten, get_meta, redact, set_meta  # noqa: E402
 
 # Transcripts sit one level above the store: ~/.claude/projects/<slug>/*.jsonl
 # next to ~/.claude/projects/<slug>/memory/.
@@ -77,6 +78,7 @@ NOISE = re.compile(
 MACHINE_START = (
     "<task-notification", "<system-reminder", "<local-command", "<command-name",
     "Caveat:", "[Request interrupted", "<user-prompt-submit-hook",
+    "[Image: original", "[Image: source:", "Tool loaded.",
 )
 MIN_TURN_CHARS = 25
 
@@ -87,20 +89,35 @@ def clean(text):
     return re.sub(r"\s+", " ", text).strip()
 
 
-def read_turns(path):
-    """Pull the human-readable dialogue out of a transcript, skipping tool output."""
-    out = []
+def _tail_mark(fh, offset, span=4096):
+    """Fingerprint of the bytes just before `offset`, to prove a transcript only grew."""
+    start = max(0, offset - span)
+    fh.seek(start)
+    return hashlib.sha1(fh.read(offset - start)).hexdigest()
+
+
+def read_turns(path, offset=0):
+    """(turns, end offset, fingerprint) for the dialogue written after `offset`.
+
+    Tool output is skipped. A transcript is append-only and a long-lived session
+    reaches gigabytes, so callers pass the offset they stopped at last time and
+    only the new lines are read. A half-written last line is left for next time.
+    """
+    out, end = [], offset
     try:
-        with open(path, encoding="utf-8", errors="ignore") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
+        with open(path, "rb") as fh:
+            fh.seek(offset)
+            for raw in fh:
+                if not raw.endswith(b"\n"):
+                    break
+                end += len(raw)
+                if b'"user"' not in raw and b'"assistant"' not in raw:
                     continue
                 try:
-                    row = json.loads(line)
+                    row = json.loads(raw.decode("utf-8", "ignore"))
                 except ValueError:
                     continue
-                if row.get("type") not in ("user", "assistant"):
+                if not isinstance(row, dict) or row.get("type") not in ("user", "assistant"):
                     continue
                 msg = row.get("message") or {}
                 content = msg.get("content")
@@ -110,14 +127,28 @@ def read_turns(path):
                         if isinstance(c, dict) and c.get("type") == "text")
                 if not isinstance(content, str):
                     continue
-                text = clean(content)
+                text = redact(clean(content))
                 if len(text) < MIN_TURN_CHARS or text.startswith(MACHINE_START):
                     continue
                 ts = row.get("timestamp") or ""
                 out.append((row["type"], ts, text[:6000]))
+            mark = _tail_mark(fh, end)
     except OSError:
-        return []
-    return out
+        return [], offset, ""
+    return out, end, mark
+
+
+def _resume_point(path, offset, mark):
+    """The stored offset if the file still starts with what we read, else 0."""
+    if not offset or not mark:
+        return 0
+    try:
+        with open(path, "rb") as fh:
+            if os.fstat(fh.fileno()).st_size < offset:
+                return 0
+            return offset if _tail_mark(fh, offset) == mark else 0
+    except OSError:
+        return 0
 
 
 def parse_ts(value, fallback):
@@ -137,7 +168,16 @@ def index(all_of_them=False, since_days=None, verbose=True):
         key=lambda p: os.path.getmtime(os.path.join(TRANSCRIPT_DIR, p)))
     cutoff = time.time() - since_days * 86400 if since_days else 0
 
-    known = {r[0]: r[1] for r in con.execute("SELECT id, indexed FROM session")}
+    have = [r[1] for r in con.execute("PRAGMA table_info(session)")]
+    for column, decl in (("offset", "INTEGER NOT NULL DEFAULT 0"),
+                         ("mark", "TEXT NOT NULL DEFAULT ''")):
+        if column not in have:
+            con.execute("ALTER TABLE session ADD COLUMN %s %s" % (column, decl))
+    con.executescript(TURN_VEC_SCHEMA)
+    con.commit()
+
+    known = {r[0]: r[1:] for r in con.execute(
+        "SELECT id, indexed, offset, mark, turns FROM session")}
     todo = []
     for fn in files:
         path = os.path.join(TRANSCRIPT_DIR, fn)
@@ -146,7 +186,7 @@ def index(all_of_them=False, since_days=None, verbose=True):
             continue
         sid = fn[:-6]
         # Re-read a session only when it has grown since we last looked.
-        if not all_of_them and known.get(sid, 0) >= mtime:
+        if not all_of_them and known.get(sid, (0,))[0] >= mtime:
             continue
         todo.append((sid, path, mtime))
 
@@ -161,31 +201,45 @@ def index(all_of_them=False, since_days=None, verbose=True):
 
     n_turns = 0
     t0 = time.time()
-    with MemoryLock():
-        for i, (sid, path, mtime) in enumerate(todo, 1):
-            turns = read_turns(path)
-            if not turns:
-                continue
-            # A live session is re-read whole every few minutes and its turns get
-            # new ids. Carry each unchanged turn's vector over and drop the rest:
-            # deleting turns alone leaves orphan vectors that grow without bound.
-            con.executescript(TURN_VEC_SCHEMA)
-            kept = {(seq, text): v for seq, text, v in con.execute(
-                "SELECT t.seq, t.text, v.v FROM turn t JOIN turn_vec v ON v.id = t.id "
-                "WHERE t.sid=?", (sid,))}
-            con.execute("DELETE FROM turn_vec WHERE id IN (SELECT id FROM turn WHERE sid=?)", (sid,))
-            con.execute("DELETE FROM turn WHERE sid=?", (sid,))
-            first = parse_ts(turns[0][1], mtime)
-            last = parse_ts(turns[-1][1], mtime)
+    for i, (sid, path, mtime) in enumerate(todo, 1):
+        _, offset, mark, base = known.get(sid, (0, 0, "", 0))
+        start = 0 if all_of_them else _resume_point(path, offset, mark)
+        turns, end, mark = read_turns(path, start)
+        if not start and not turns:
+            continue
+        # One session per lock and per commit: a run that is cut short keeps
+        # what it finished instead of starting over next time.
+        with MemoryLock():
+            kept = {}
+            if not start:
+                # Read whole: first sight of a session, or a file that was
+                # rewritten. Carry each unchanged turn's vector over and drop
+                # the rest: deleting turns alone leaves orphan vectors that grow
+                # without bound.
+                base = 0
+                kept = {(seq, text): v for seq, text, v in con.execute(
+                    "SELECT t.seq, t.text, v.v FROM turn t JOIN turn_vec v ON v.id = t.id "
+                    "WHERE t.sid=?", (sid,))}
+                con.execute("DELETE FROM turn_vec WHERE id IN (SELECT id FROM turn WHERE sid=?)", (sid,))
+                con.execute("DELETE FROM turn WHERE sid=?", (sid,))
+            first = parse_ts(turns[0][1], mtime) if turns else mtime
+            last = parse_ts(turns[-1][1], mtime) if turns else mtime
             opening = next((t for r, _ts, t in turns if r == "user"), "")[:300]
-            con.execute(
-                "INSERT INTO session(id, path, started, ended, turns, bytes, opening, indexed) "
-                "VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
-                " ended=excluded.ended, turns=excluded.turns, bytes=excluded.bytes, "
-                " opening=excluded.opening, indexed=excluded.indexed",
-                (sid, path, first, last, len(turns), os.path.getsize(path),
-                 opening, mtime))
-            for seq, (role, ts, text) in enumerate(turns):
+            if start:
+                con.execute(
+                    "UPDATE session SET ended=CASE WHEN ? THEN ? ELSE ended END, turns=?, "
+                    "bytes=?, indexed=?, offset=?, mark=? WHERE id=?",
+                    (bool(turns), last, base + len(turns), end, mtime, end, mark, sid))
+            else:
+                con.execute(
+                    "INSERT INTO session(id, path, started, ended, turns, bytes, opening, "
+                    " indexed, offset, mark) VALUES (?,?,?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(id) DO UPDATE SET "
+                    " ended=excluded.ended, turns=excluded.turns, bytes=excluded.bytes, "
+                    " opening=excluded.opening, indexed=excluded.indexed, "
+                    " offset=excluded.offset, mark=excluded.mark",
+                    (sid, path, first, last, len(turns), end, opening, mtime, end, mark))
+            for seq, (role, ts, text) in enumerate(turns, base):
                 if forgotten(text):      # forget.txt (memlib.forgotten): never indexed
                     continue
                 cur = con.execute(
@@ -196,13 +250,13 @@ def index(all_of_them=False, since_days=None, verbose=True):
                     con.execute("INSERT OR REPLACE INTO turn_vec(id, v) VALUES (?, ?)",
                                 (cur.lastrowid, vec))
                 n_turns += 1
-            if verbose and i % 50 == 0:
-                print("  %d/%d sessions, %d turns (%.0fs)" % (i, len(todo), n_turns, time.time() - t0))
-        set_meta(con, "sessions_indexed", time.time())
-        con.commit()
+            set_meta(con, "sessions_indexed", time.time())
+            con.commit()
+        if verbose and i % 50 == 0:
+            print("  %d/%d sessions, %d turns (%.0fs)" % (i, len(todo), n_turns, time.time() - t0))
     con.close()
     if verbose:
-        print("indexed %d turns from %d session(s) in %.0fs"
+        print("indexed %d new turns from %d session(s) in %.0fs"
               % (n_turns, len(todo), time.time() - t0))
     return n_turns
 
@@ -408,6 +462,12 @@ def embed_new_turns(con=None, batch=4000, limit=None, verbose=False):
     con = con or connect()
     con.executescript(SCHEMA + TURN_VEC_SCHEMA)
     done = 0
+    # Loading the model costs more than finding out there is nothing to do.
+    if not con.execute("SELECT 1 FROM turn t LEFT JOIN turn_vec v ON v.id = t.id "
+                       "WHERE v.id IS NULL LIMIT 1").fetchone():
+        if own:
+            con.close()
+        return 0
     try:
         model = E.model()
     except Exception:

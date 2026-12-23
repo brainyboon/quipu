@@ -33,7 +33,8 @@ ROOT = os.environ.get("CLAUDE_PLUGIN_ROOT") or os.path.dirname(HERE)
 SRC = os.path.join(ROOT, "src")
 RECALL = os.path.join(SRC, "recall.py")
 sys.path.insert(0, SRC)
-from memlib import LOG_DIR, MEM_ROOT, PERSON, STATE_ROOT  # noqa: E402
+from memlib import LOG_DIR, MEM_ROOT, PERSON, STATE_ROOT, redact  # noqa: E402
+from recall import relevant_update  # noqa: E402
 
 # Profiles are composed from the store and already sit in context at session
 # start; another person's profile describes someone who is not here.
@@ -108,12 +109,27 @@ def session_context(transcript_path):
     """The last few real turns, so the query knows what we are working on."""
     if not transcript_path or not os.path.exists(transcript_path):
         return ""
-    try:
-        with open(transcript_path, encoding="utf-8", errors="ignore") as fh:
-            lines = fh.readlines()[-400:]
-    except OSError:
-        return ""
+    # Tool results and pasted images push a long session past a gigabyte, and
+    # this runs before every answer: reading one whole cost 2 seconds and 1.2 GB
+    # of memory per prompt. Read back from the end until there is enough.
+    turns = []
+    for tail in (1 << 20, 8 << 20, 32 << 20):
+        try:
+            size = os.path.getsize(transcript_path)
+            with open(transcript_path, "rb") as fh:
+                fh.seek(max(0, size - tail))
+                lines = fh.read().decode("utf-8", "ignore").split("\n")
+        except OSError:
+            return ""
+        if size > tail:
+            lines = lines[1:]            # a partial first line
+        turns = recent_turns(lines[-400:])
+        if len(turns) >= CONTEXT_TURNS or size <= tail:
+            break
+    return " ".join(turns[-CONTEXT_TURNS:])
 
+
+def recent_turns(lines):
     turns = []
     for line in lines:
         line = line.strip()
@@ -138,8 +154,7 @@ def session_context(transcript_path):
         if len(content) < 12 or is_machine_turn(content):
             continue
         turns.append(content[:CONTEXT_CHARS])
-
-    return " ".join(turns[-CONTEXT_TURNS:])
+    return turns
 
 
 def load_state(session_id):
@@ -192,6 +207,11 @@ def main():
     # or capture run would recurse into itself.
     if os.environ.get("QUIPU_CHILD"):
         return 0
+    # A script's `claude -p` or an SDK agent is not the operator asking. By
+    # December they were a fifth of all recalls: translation batches and image
+    # checks being handed notes about something else.
+    if os.environ.get("CLAUDE_CODE_ENTRYPOINT", "").startswith("sdk"):
+        return 0
 
     try:
         payload = json.load(sys.stdin)
@@ -228,7 +248,9 @@ def main():
     # one of the two searches found tops out at half the score of one both found,
     # and those are often the right ones, so that cut sits just under half.
     # Without a meaning index the scores are plain keyword scores.
-    cut = 0.45 if any("cos" in h for h in hits) else 0.72
+    # A hit that carries `useful` has already been judged on its own merit.
+    cut = (0.0 if any("useful" in h for h in hits)
+           else 0.45 if any("cos" in h for h in hits) else 0.72)
     top = max(h.get("score", 0) for h in hits)
     strong = [h for h in hits if h.get("score", 0) >= top * cut]
 
@@ -285,6 +307,9 @@ def main():
             note += " [from %s's sessions]" % ("the default user" if who == "me" else who.capitalize())
         snippet = (h.get("descr") or "").strip() or h.get("body", "")
         snippet = re.sub(r"\s+", " ", snippet)[:230]
+        update = relevant_update(h["rel"], h.get("query_terms"))
+        if update:
+            snippet += " UPDATE %s" % update[:190]
         line = "- **%s** (`%s`)%s: %s" % (h["title"], h["rel"], note, snippet)
         if used + len(line) > BUDGET and lines:
             break
@@ -310,7 +335,7 @@ def main():
         con.execute(
             "INSERT INTO injection(ts, session, nonce, rels, chars, prompt) "
             "VALUES (?,?,?,?,?,?)",
-            (time.time(), session_id, nonce, ",".join(rels), used, prompt[:200]))
+            (time.time(), session_id, nonce, ",".join(rels), used, redact(prompt[:200])))
         for rel in rels:
             con.execute(
                 "UPDATE doc SET last_retrieved=?, retrieved_n=retrieved_n+1 WHERE rel=?",

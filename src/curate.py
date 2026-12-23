@@ -400,6 +400,9 @@ def apply_verdict(con, v, dry=False):
 DETAIL_INDEX = "_index/detail-map.md"
 TARGET_BYTES = 21000          # 25,000 cap, kept with headroom to grow into
 TARGET_LINES = 185            # 200 cap
+HARD_LINES, HARD_BYTES = 197, 24500     # a line or two before the loader cuts
+REST_LINES, REST_BYTES = 188, 23500     # room for a few days of new pointers
+MORE_RULES = "_index/more-rules.md"
 LINE_CAP = 165                # a pointer line does not need to be a paragraph
 
 
@@ -411,7 +414,7 @@ def compact_memory_md(dry=False, verbose=True):
     bottom of the file, usually the newest lines, silently never loads.
 
     This does nothing while the file fits. When it does not, nothing is deleted:
-    nested lines and the last pointer lines move to an _index file that
+    nested lines and the pointers recall already serves move to _index files that
     retrieval still reaches, and a trimmed pointer keeps its full text there.
     """
     if not os.path.exists(MEMORY_MD):
@@ -446,17 +449,36 @@ def compact_memory_md(dry=False, verbose=True):
 
     kept = [trim(l) for l in kept]
 
-    # Nested lines are gone and the file still sits at the cap, so moving them
-    # cannot help twice. Enforce real headroom: while over the target, move the
-    # LAST pointer line, the part the loader would have dropped anyway, into the
-    # detail map. Recall reaches every moved line, so nothing becomes unfindable.
-    def is_movable(i):
-        return kept[i].startswith("- [")
-    while len(kept) > TARGET_LINES or len("\n".join(kept).encode("utf-8")) > TARGET_BYTES:
-        idx = next((i for i in range(len(kept) - 1, -1, -1) if is_movable(i)), None)
-        if idx is None:
-            break
-        moved.append(kept.pop(idx))
+    # Over the HARD limit something has to give, and silence is the worst
+    # choice: the loader drops the bottom of the file, which is the newest part.
+    # Move the plain rules recall already brings up most by itself: those reach a
+    # session when they matter, so carrying them in every session as well buys
+    # the least. (Oldest first was tried and picked the foundations.) Rules
+    # marked HARD, bold group pointers and links into _index/ stay.
+    rules = []
+    size = len("\n".join(kept).encode("utf-8"))
+    if len(kept) > HARD_LINES or size > HARD_BYTES:
+        order = []
+        con = connect()
+        served = dict(con.execute("SELECT rel, retrieved_n FROM doc"))
+        con.close()
+        for i, line in enumerate(kept):
+            targets = [t for _l, t in INDEX_LINK.findall(line)]
+            if (not line.startswith("- [") or not targets or "HARD" in line or "**" in line
+                    or any(t.startswith("_index/") for t in targets)):
+                continue
+            order.append((-min(served.get(t, 0) for t in targets), i))
+        drop = set()
+        for _n, i in sorted(order):
+            if len(kept) - len(drop) <= REST_LINES and size <= REST_BYTES:
+                break
+            drop.add(i)
+            size -= len(kept[i].encode("utf-8")) + 1
+        rules = [kept[i] for i in sorted(drop)]
+        kept = [l for i, l in enumerate(kept) if i not in drop]
+        if rules and not any(MORE_RULES in l for l in kept):
+            kept.append("- **More rules**, moved here to keep this file loading: [list](%s); "
+                        "recall still brings each one up" % MORE_RULES)
 
     # Collapse runs of blank lines left behind by the moved bullets.
     squeezed, blank = [], False
@@ -481,6 +503,8 @@ def compact_memory_md(dry=False, verbose=True):
                  "FITS" if after[0] <= MEMORY_MD_MAX_LINES and after[1] <= MEMORY_MD_MAX_BYTES
                  else "STILL OVER"))
         print("  %d detail line(s) move to %s" % (len(moved), DETAIL_INDEX))
+        for line in rules:
+            print("  -> %s: %s" % (MORE_RULES, line[:110]))
     if dry:
         return after
 
@@ -501,6 +525,15 @@ def compact_memory_md(dry=False, verbose=True):
     new_lines = [m for m in moved if m not in seen]
     body = (existing if existing else header) + "\n".join(new_lines) + "\n"
     write_atomic(detail_path, body)
+    if rules:
+        more_path = os.path.join(MEM_ROOT, MORE_RULES)
+        more = ("# More rules\n\nStanding rules moved out of MEMORY.md because Claude Code loads "
+                "only its first 200 lines or 25,000 bytes. They still apply.\n\n")
+        if os.path.exists(more_path):
+            with open(more_path, encoding="utf-8") as fh:
+                more = fh.read().rstrip("\n") + "\n"
+        write_atomic(more_path, more + "\n".join(
+            re.sub(r"\]\((?!_index/|\.\./)", "](../", l) for l in rules if l not in more) + "\n")
     write_atomic(MEMORY_MD, text)
 
     con = connect()

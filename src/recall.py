@@ -21,6 +21,7 @@ Usage:
 """
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -33,7 +34,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from memlib import (  # noqa: E402
     HALF_LIFE_DAYS, TYPE_WEIGHT, MemoryLock,
-    connect, doc_kind, get_meta, read_doc, set_meta, split_sections, walk_memory,
+    connect, doc_kind, get_meta, read_doc, set_meta, split_sections, split_updates,
+    walk_memory,
 )
 
 # Conversational filler only. Words like "new", "add", "check" and "fix" were
@@ -102,18 +104,40 @@ BM25_WEIGHT = 0.12
 
 
 def store_signature():
-    n = newest = size = 0
-    for p, _rel, mt in walk_memory():
-        n += 1
-        newest = max(newest, mt)
+    """Changes whenever any file is added, removed or edited."""
+    h = hashlib.sha1()
+    for p, rel, mt in walk_memory():
         try:
-            size += os.path.getsize(p)
+            h.update(("%s|%.3f|%d\n" % (rel, mt, os.path.getsize(p))).encode("utf-8"))
         except OSError:
             pass
-    return "%d:%.0f:%d" % (n, newest, size)
+    return h.hexdigest()
+
+
+INDEX_FORMAT = "4"          # bump when chunking or the columns change
+
+
+def _doc_sig(mtime, size, enriched_at):
+    return "%s|%.3f|%d|%.3f" % (INDEX_FORMAT, mtime, size, enriched_at or 0)
+
+
+NOTED_RE = re.compile(
+    r"(?m)^\s*(?:modified|created|updated):\s*\"?(20\d\d-\d\d-\d\d)"
+    r"|session on (20\d\d-\d\d-\d\d)|\(since (20\d\d-\d\d-\d\d)|^- (20\d\d-\d\d-\d\d) \(auto\)")
+
+
+def noted_on(raw, mtime):
+    """When a memory last said something new, by its own dates. The file's mtime
+    is only the fallback: a fresh clone or a sync stamps every file with today."""
+    days = [d for m in NOTED_RE.findall(raw) for d in m if d]
+    try:
+        return min(time.time(), time.mktime(time.strptime(max(days), "%Y-%m-%d")) + 43200)
+    except (ValueError, OverflowError):
+        return mtime
 
 
 def build_index(force=False, verbose=False):
+    """Re-index only the files that changed, or whose search words did."""
     con = connect()
     want = store_signature() + "|" + (get_meta(con, "enrich_sig") or "")
     if not force and get_meta(con, "index_sig") == want:
@@ -121,10 +145,19 @@ def build_index(force=False, verbose=False):
         return 0
 
     with MemoryLock():
-        con.execute("DELETE FROM chunk")
         n_docs = n_chunks = 0
         live_rels = []
+        old = {r[0]: (r[1], r[2]) for r in con.execute("SELECT rel, hash, sig FROM doc")}
+        enriched = dict(con.execute("SELECT hash, ts FROM enrich"))
         for path, rel, mtime in walk_memory():
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                continue
+            was_hash, was_sig = old.get(rel, ("", ""))
+            if not force and was_sig and was_sig == _doc_sig(mtime, size, enriched.get(was_hash)):
+                live_rels.append(rel)
+                continue
             try:
                 meta, body, sha, raw = read_doc(path)
             except OSError:
@@ -134,15 +167,19 @@ def build_index(force=False, verbose=False):
             kind = doc_kind(meta, rel)
             live_rels.append(rel)
             con.execute(
-                "INSERT INTO doc(rel, path, name, descr, kind, hash, mtime, bytes) "
-                "VALUES (?,?,?,?,?,?,?,?) "
+                "INSERT INTO doc(rel, path, name, descr, kind, hash, mtime, bytes, sig, noted, updates) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(rel) DO UPDATE SET "
                 "  path=excluded.path, name=excluded.name, descr=excluded.descr, "
                 "  kind=excluded.kind, hash=excluded.hash, mtime=excluded.mtime, "
-                "  bytes=excluded.bytes",
-                (rel, path, name, descr, kind, sha, mtime, len(raw)),
+                "  bytes=excluded.bytes, sig=excluded.sig, noted=excluded.noted, "
+                "  updates=excluded.updates",
+                (rel, path, name, descr, kind, sha, mtime, len(raw),
+                 _doc_sig(mtime, size, enriched.get(sha)), noted_on(raw, mtime),
+                 "\n".join("%s %s" % u for u in split_updates(raw)[1])),
             )
             doc_id = con.execute("SELECT id FROM doc WHERE rel=?", (rel,)).fetchone()[0]
+            con.execute("DELETE FROM chunk WHERE rel=?", (rel,))
             n_docs += 1
 
             row = con.execute(
@@ -161,9 +198,11 @@ def build_index(force=False, verbose=False):
                 n_chunks += 1
 
         # A memory file the user deleted should stop being recalled.
-        if live_rels:
-            marks = ",".join("?" * len(live_rels))
-            con.execute("DELETE FROM doc WHERE rel NOT IN (%s)" % marks, live_rels)
+        live = set(live_rels)
+        if live:
+            gone = [(r,) for r in old if r not in live]
+            con.executemany("DELETE FROM chunk WHERE rel=?", gone)
+            con.executemany("DELETE FROM doc WHERE rel=?", gone)
 
         set_meta(con, "index_sig", want)
         set_meta(con, "index_built", time.time())
@@ -174,7 +213,7 @@ def build_index(force=False, verbose=False):
     except Exception:
         pass                        # meaning search is an addition, never a dependency
     if verbose:
-        print("indexed %d chunks across %d memories" % (n_chunks, n_docs))
+        print("indexed %d changed memories, %d in all" % (n_docs, len(live_rels)))
     return n_chunks
 
 
@@ -452,16 +491,18 @@ def embed_docs(verbose=False, fetch=True):
         "SELECT d.rel, d.name, d.descr, d.hash, "
         "       COALESCE(e.summary,''), COALESCE(e.aliases,''), COALESCE(e.triggers,''), "
         "       COALESCE((SELECT substr(c.body, 1, 700) FROM chunk c WHERE c.rel = d.rel "
-        "                 ORDER BY c.id LIMIT 1), '') "
+        "                 ORDER BY c.id LIMIT 1), ''), d.updates "
         "FROM doc d LEFT JOIN enrich e ON e.hash = d.hash").fetchall()
     todo, live = [], set()
-    for rel, name, descr, sha, summary, aliases, triggers, body in rows:
+    for rel, name, descr, sha, summary, aliases, triggers, body, updates in rows:
         live.add(rel)
         sig = "%s|%d|%d" % (sha, len(summary), len(aliases))
+        if updates:
+            sig += "|%d" % len(updates)
         if have.get(rel) == sig:
             continue
-        text = "%s. %s %s %s %s %s" % (name.replace("-", " ").replace("_", " "), descr,
-                                       summary, aliases, triggers, body)
+        text = "%s. %s %s %s %s %s %s" % (name.replace("-", " ").replace("_", " "), descr,
+                                          updates[:400], summary, aliases, triggers, body)
         todo.append((rel, sig, text))
     if todo:
         model = E.model()
@@ -597,6 +638,9 @@ def search_ranked(prompt, context="", limit=4, floor=DEFAULT_FLOOR):
     need = MEANING_FLOOR if len(lex[0]["query_terms"]) > 1 else MEANING_FLOOR_ONE_WORD
     if max(cos) < need:
         return []
+    chosen = pick_useful(prompt, context, lex[0]["query_terms"], floor, pool)
+    if chosen is not None:
+        return chosen[:limit]
     # Nearest is not near. In a small store every memory is somebody's neighbour,
     # so one found by meaning alone must come close to the best match.
     near = max(cos) * MEANING_NEAR
@@ -609,6 +653,92 @@ def search_ranked(prompt, context="", limit=4, floor=DEFAULT_FLOOR):
         if not h.get("query_terms"):
             h["query_terms"] = lex[0]["query_terms"]
     return fused
+
+
+# Will this note change what the assistant does? A small logistic score, fitted
+# 2026-12-23 on 198 real operator messages and 3,769 graded message-note pairs.
+# Each message was only matched with notes that existed when it was typed:
+# without that rule the fit looks twice as good as it is, because a note written
+# after a conversation matches that conversation perfectly. Cross-validated
+# against plain rank fusion: a fifth fewer notes shown, more of them useful.
+# The biggest single signal is age, and it is what rank fusion ignored.
+USEFUL = {"rrf": 64.8, "lex_s": 0.0158, "cos": 1.573, "seg": 3.213, "ctxcos": 1.438,
+          "nev": 0.0603, "aged": -0.435, "hard": 1.098}
+USEFUL_BIAS = -5.957
+USEFUL_MIN = 0.10          # below this a note is more likely noise than help
+USEFUL_WORDS = 12          # a short direct question names its subject: rank fusion
+                           # already answers those, and this score made them worse
+USEFUL_STORE = 200         # term rarity means little in a store smaller than this
+
+
+def pick_useful(prompt, context, terms, floor, pool):
+    """Candidates ranked by how likely each is to help, or None if it cannot say."""
+    E = _embed_mod()
+    if E is None or len(set(prompt.lower().split())) <= USEFUL_WORDS:
+        return None
+    import numpy as np
+    lex = search(prompt, context=context, limit=12, floor=0.0)
+    lex_rank = {h["rel"]: i for i, h in enumerate(lex)}
+    lex_score = {h["rel"]: h["score"] for h in lex}
+    cands = {h["rel"]: h for h in pool[:16]}
+    for h in lex:
+        cands.setdefault(h["rel"], h)
+    con = connect()
+    try:
+        if con.execute("SELECT count(*) FROM doc").fetchone()[0] < USEFUL_STORE:
+            return None
+        marks = ",".join("?" * len(cands))
+        noted = dict(con.execute(
+            "SELECT rel, CASE WHEN noted > 0 THEN noted ELSE mtime END FROM doc "
+            "WHERE rel IN (%s)" % marks, list(cands)))
+    finally:
+        con.close()
+    model = E.model()
+    sentences = [s for s in re.split(r"(?<=[.!?\n])\s+", prompt) if len(s) > 12][:14] or [prompt]
+    said = np.array([model.encode(s) for s in sentences])
+    around = model.encode(context[-1500:]) if context else np.zeros(said.shape[1])
+    low = min([h["cos"] for h in pool if h.get("cos") is not None] or [0.0]) - 0.05
+    hyb_rank = {h["rel"]: i for i, h in enumerate(pool[:16])}
+    now, named, out = time.time(), set(terms), []
+    for rel, h in cands.items():
+        note = model.encode((h.get("descr") or h.get("body") or "")[:230])
+        x = {
+            "rrf": 1.0 / (60 + lex_rank.get(rel, 40)) + 1.0 / (60 + hyb_rank.get(rel, 40)),
+            "lex_s": lex_score.get(rel, 0.0),
+            "cos": h["cos"] if h.get("cos") is not None else low,
+            "seg": float((said @ note).max()),
+            "ctxcos": float(around @ note),
+            "nev": len(set(h.get("evidence") or []) & named),
+            "aged": math.log(1 + max(0.0, now - noted.get(rel, now)) / 86400.0),
+            "hard": 1.0 if "HARD" in (h.get("descr") or "") else 0.0,
+        }
+        z = USEFUL_BIAS + sum(USEFUL[k] * v for k, v in x.items())
+        p = 1.0 / (1.0 + math.exp(-z))
+        if h.get("superseded_by"):
+            p *= SUPERSEDED_PENALTY
+        if p < USEFUL_MIN:
+            continue
+        item = dict(h, useful=round(p, 3), score=round(100 * p, 2))
+        item["query_terms"] = h.get("query_terms") or list(terms)
+        out.append(item)
+    out.sort(key=lambda h: -h["score"])
+    return out
+
+
+def relevant_update(rel, terms):
+    """The newest line added under a memory that touches what was just asked."""
+    con = connect()
+    try:
+        row = con.execute("SELECT updates FROM doc WHERE rel=?", (rel,)).fetchone()
+    finally:
+        con.close()
+    want = {stem(t) for t in terms or []}
+    best = None
+    for line in ((row[0] if row else "") or "").split("\n"):
+        n = len(want & {stem(w) for w in word_set(line[11:])})
+        if n and (best is None or n > best[0]):      # newest first: ties keep it
+            best = (n, line)
+    return best[1] if best else ""
 
 
 def first_sentence(text, cap=230):

@@ -120,13 +120,9 @@ def demote(entry, reason):
         try:
             with MemoryLock():
                 con = connect()
-                con.execute(
-                    "INSERT INTO review(ts, kind, rels, detail, status) "
-                    "VALUES (?,?,?,?, 'open')",
-                    (time.time(), "update", rel,
-                     "USER.md line dropped, not written to a new file: %s "
-                     "already carries it (score %s). Line was: %s"
-                     % (rel, score, entry["text"][:150])))
+                audit(con, "profile-line-dropped", rel,
+                      "already carried there (score %s): %s" % (score, entry["text"][:150]),
+                      "profile")
                 con.commit(); con.close()
         except Exception:
             pass

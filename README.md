@@ -41,6 +41,38 @@ Read it honestly:
   differed by 0.007.
 
 Method, what each change was worth, and how to reproduce it: [bench/](bench/README.md).
+That run is from September 2026, before 1.2.0.
+
+### On real work
+
+A benchmark is not your terminal, so 1.2.0 was measured on the store it was built
+for: 4,200 notes, 198 messages the operator really typed, and every note shown
+graded by a model as "would change what the assistant does" or not. Each message
+was matched only with notes that already existed when it was typed.
+
+| | 1.1.0 | 1.2.0 |
+| --- | --- | --- |
+| notes shown | 755 | 606 |
+| notes that helped | 95 (12.6%) | 110 (18.2%) |
+| messages that got at least one useful note | 74 | 82 |
+
+The 1.2.0 column is cross-validated: each message was scored by weights that never
+saw it. It is still one person's store and one judge, and four notes in five still
+do not help. Two mistakes we made on the way, so you can check for them in anyone's
+numbers, including ours:
+
+- Notes written *after* a conversation match that conversation perfectly. Leaving
+  them in doubled the score.
+- Our first sample was 57% lines written by the app, not by a person.
+
+Upkeep, on the same laptop:
+
+| | 1.1.0 | 1.2.0 |
+| --- | --- | --- |
+| reading new conversation, per run | 43 s | about 1 s |
+| re-indexing notes, per run | 62 s | 0.1 s |
+| checking for notes to embed, per run | 41 s | 0.1 s |
+| reading context before each prompt, 1.8 GB session | 1.9 s and 1.2 GB of memory | 0.02 s |
 
 ## Install
 
@@ -91,12 +123,25 @@ every 10 min  ->  enrich, embed, curate, verify                 at most 2 fact n
   break production" finds a note about deploy safety.
 - **Recall** ([`hooks/memory-recall.py`](hooks/memory-recall.py)). Searches the
   prompt, sharpened by the last few turns. Keywords decide whether to speak at
-  all; keywords and meaning together decide which memories come first. Stays
-  silent on "ok, go ahead", skips machine-generated turns, and never serves the
-  same topic twice in a session.
+  all; keywords and meaning together decide which memories come first. Once a
+  store passes 200 notes, a message longer than a dozen words goes through one
+  more step: a small arithmetic score, no model, for whether each note would
+  actually help, which also weighs how old it is. Stays silent on "ok, go ahead",
+  skips scripts and machine-generated turns, and never serves the same topic
+  twice in a session.
+- **Corrections** ([`src/memlib.py`](src/memlib.py)). When a session learns that
+  a note is out of date, a dated line is added under it and recall shows it beside
+  the note. The note itself is never rewritten. Until 1.2.0 these went to a review
+  queue. Ours reached 1,494 and nobody had opened it.
+- **Secrets** ([`src/memlib.py`](src/memlib.py)). Anything shaped like a live key,
+  token or password is blanked before a turn or a memory is stored.
 - **Conversation search** ([`src/sessions.py`](src/sessions.py),
   [`src/embed.py`](src/embed.py)). Every past turn is indexed. Candidates come
   from keywords and from meaning, gathered wide, fused by rank and cut late.
+- **The 200-line limit** ([`src/curate.py`](src/curate.py)). Claude Code loads only
+  the first 200 lines or 25 KB of `MEMORY.md`, and what falls off is the newest
+  part. When the file gets close, plain pointers that recall already brings up by
+  itself move to `_index/more-rules.md`. Lines marked HARD stay.
 - **Curation** ([`src/curate.py`](src/curate.py)). Contradictions are resolved by
   superseding, never deleting. Every decision is logged and one command undoes it.
 - **Verification** ([`src/verify.py`](src/verify.py)). A memory is a set of
@@ -150,6 +195,11 @@ Put one pattern per line in `forget.txt` in the memory directory. New memories,
 facts and indexed turns that match are never saved. It does not remove what is
 already stored; delete those notes yourself.
 
+## Tests
+
+`python3 tests/test_memory.py` runs in under a second, with no model and no
+network, in a throwaway folder.
+
 ## Design rules
 
 1. **No model on the prompt path.** A model round trip from a hook took 8.6
@@ -161,6 +211,7 @@ already stored; delete those notes yourself.
    conditional questions from 0.70 to 0.06.
 4. **Never delete.** Supersede with a label, an audit log and an undo.
 5. **A probe can prove life, never death.**
+6. **A queue nobody reads is a bug.** Settle it safely or do not raise it.
 
 ## License
 

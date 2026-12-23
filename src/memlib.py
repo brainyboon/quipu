@@ -242,6 +242,7 @@ CREATE TABLE IF NOT EXISTS chunk (
   mtime   REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS chunk_doc ON chunk(doc_id);
+CREATE INDEX IF NOT EXISTS chunk_rel ON chunk(rel);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
   title, descr, aids, body,
@@ -324,6 +325,9 @@ CREATE TABLE IF NOT EXISTS review (
 MIGRATIONS = [
     ("doc", "last_retrieved", "REAL NOT NULL DEFAULT 0"),
     ("doc", "retrieved_n", "INTEGER NOT NULL DEFAULT 0"),
+    ("doc", "sig", "TEXT NOT NULL DEFAULT ''"),
+    ("doc", "noted", "REAL NOT NULL DEFAULT 0"),
+    ("doc", "updates", "TEXT NOT NULL DEFAULT ''"),
 ]
 
 
@@ -435,12 +439,65 @@ def walk_memory():
                 continue
 
 
+UPDATES_HEAD = "## Updates"
+UPDATE_LINE = re.compile(r"^- (20\d\d-\d\d-\d\d) \(auto\): (.+)$", re.M)
+MAX_UPDATES = 8
+
+
+def split_updates(raw):
+    """(the note as written, [(day, text)] newest first) for one memory file."""
+    i = raw.find("\n" + UPDATES_HEAD + "\n")
+    if i < 0:
+        return raw, []
+    return raw[:i].rstrip("\n") + "\n", UPDATE_LINE.findall(raw[i:])
+
+
+def add_update(rel, text, day=None):
+    """Put a dated line under a memory without touching a word of the memory.
+
+    A correction used to go to a review queue, and by 2026-12-23 there were
+    1,494 of them that nobody had opened: the store knew a note was out of date
+    and kept serving it. Rewriting notes automatically did damage in September,
+    so nothing is rewritten here. The line is added, dated and marked (auto),
+    recall shows it beside the note, and git holds every version.
+    """
+    text = re.sub(r"\s+", " ", redact(text or "")).strip()[:300]
+    path = os.path.realpath(os.path.join(MEM_ROOT, rel or ""))
+    if not text or not rel or not path.startswith(os.path.realpath(MEM_ROOT) + os.sep):
+        return "nothing to add"
+    if forgotten(text):
+        return "forgotten (forget.txt)"
+    try:
+        with open(path, encoding="utf-8", errors="ignore") as fh:
+            note, updates = split_updates(fh.read())
+    except OSError:
+        return "no such memory"
+    words = _content_words(text)
+    if len(words & _content_words(note)) >= 0.8 * len(words):
+        return "already says it"
+    # A later line on the same point replaces the earlier one.
+    kept = [(d, t) for d, t in updates
+            if len(words & _content_words(t)) < 0.6 * max(1, min(len(words), len(_content_words(t))))]
+    kept = sorted(kept + [(day or time.strftime("%Y-%m-%d"), text)], reverse=True)[:MAX_UPDATES]
+    write_atomic(path, note.rstrip("\n") + "\n\n" + UPDATES_HEAD + "\n\n"
+                 + "\n".join("- %s (auto): %s" % u for u in kept) + "\n")
+    return "added"
+
+
+def _content_words(text):
+    return set(re.findall(r"[a-z0-9]{4,}", text.lower()))
+
+
 def read_doc(path):
-    """Return (meta, body, sha1, raw) for one memory file."""
+    """Return (meta, body, sha1, raw) for one memory file.
+
+    The hash covers the note as written, not the lines added under it, so an
+    update does not send the note back through the model for new search words.
+    """
     with open(path, encoding="utf-8", errors="ignore") as fh:
         raw = fh.read()
     meta, body = parse_frontmatter(raw)
-    return meta, body, hashlib.sha1(raw.encode("utf-8")).hexdigest(), raw
+    return meta, body, hashlib.sha1(split_updates(raw)[0].encode("utf-8")).hexdigest(), raw
 
 
 def doc_kind(meta, rel):
@@ -640,6 +697,64 @@ def rebind(root, state=None):
         if hasattr(mod, "USER_MD"):
             mod.USER_MD = os.path.join(MEM_ROOT, user_md_name())
     return MEM_ROOT, STATE_ROOT
+
+
+# --- credentials ---------------------------------------------------------------
+
+# Live credentials. A hit here means the push is refused.
+BLOCKING = [
+    ("AWS secret access key", r"(?i)aws.{0,20}secret.{0,20}[=:]\s*['\"]?[A-Za-z0-9/+=]{40}"),
+    ("GitHub token",          r"gh[pousr]_[A-Za-z0-9]{30,}"),
+    ("GitHub fine-grained",   r"github_pat_[A-Za-z0-9_]{50,}"),
+    # The three `sk`/`rk` patterns carry a left boundary because nothing else
+    # gives them one: English ends words in "sk" constantly, so `sk-[\w-]{32,}`
+    # matched "never-a[sk-clarifying-questions-before-starting]" and blocked
+    # every commit to a memory store whose whole subject is asking and tasks.
+    # Same bug class as "mini" inside "gemini" and "synthes" inside
+    # "synthesised": a substring match with no anchor.
+    ("OpenAI key",            r"(?<![A-Za-z0-9])sk-(?:proj-)?[A-Za-z0-9_-]{32,}"),
+    ("Anthropic key",         r"(?<![A-Za-z0-9])sk-ant-[A-Za-z0-9_-]{20,}"),
+    ("Slack token",           r"xox[baprs]-[A-Za-z0-9-]{10,}"),
+    ("Stripe key",            r"(?<![A-Za-z0-9])(?:sk|rk)_live_[A-Za-z0-9]{20,}"),
+    ("Doppler token",         r"dp\.(?:st|sa|ct)\.[A-Za-z0-9_-]{30,}"),
+    ("Private key block",     r"-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----"),
+    ("Google API key",        r"AIza[0-9A-Za-z_-]{35}"),
+    ("Convex deploy key",     r"(?:prod|dev):[a-z-]+-[a-z]+-\d+\|[A-Za-z0-9]{30,}"),
+    ("JWT with payload",      r"eyJ[A-Za-z0-9_-]{20,}\.eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{10,}"),
+]
+
+# Only for redaction: shapes too loose to refuse a commit over, and safe to blank.
+REDACT_ALSO = [
+    ("AWS key id",      r"\bAKIA[0-9A-Z]{16}\b"),
+    ("Telegram token",  r"\b\d{8,10}:AA[A-Za-z0-9_-]{30,}"),
+    ("Stripe test key", r"(?<![A-Za-z0-9])(?:sk|rk)_test_[A-Za-z0-9]{20,}"),
+    ("Doppler token",   r"dp\.(?:st|sa|ct|pt|scim|audit)\.[A-Za-z0-9._-]{30,}"),
+    ("token",           r"\beyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{10,}"),
+    ("password in URL", r"(?<=://)[^/\s:@]+:[^/\s@]{6,}(?=@)"),
+]
+# password = "x", api_key: x. Only the value goes, and only when it looks random:
+# letters and digits mixed, so prose like "token: see-doppler-core" survives.
+ASSIGNED = re.compile(
+    r"(?i)(\b(?:password|passwd|secret|api[_-]?key|access[_-]?key|token)\b[\"']?\s*[:=]\s*[\"']?)"
+    r"(?=[A-Za-z0-9_\-./+]*\d)(?=[A-Za-z0-9_\-./+]*[A-Za-z])([A-Za-z0-9_\-./+]{16,})")
+_REDACT = None
+
+
+def redact(text):
+    """Blank anything shaped like a live credential before it is stored.
+
+    People paste keys into conversations, and an index makes them searchable
+    forever and injects them back into later sessions. The scan in backup.py
+    stops a key leaving the machine; this stops it being written down at all.
+    """
+    global _REDACT
+    if not text:
+        return text
+    if _REDACT is None:
+        _REDACT = [(n, re.compile(p)) for n, p in BLOCKING + REDACT_ALSO]
+    for name, pat in _REDACT:
+        text = pat.sub("[redacted %s]" % name, text)
+    return ASSIGNED.sub(lambda m: m.group(1) + "[redacted]", text)
 
 
 def log_line(name, *fields):

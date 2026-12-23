@@ -1,6 +1,6 @@
 {
   "name": "quipu",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Memory for Claude Code that keeps up when things change. Captures what a session learned, keeps facts about people and organisations current with a dated history, and recalls by keywords and meaning with no model on the prompt path.",
   "author": {
     "name": "Brainy",

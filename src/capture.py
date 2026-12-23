@@ -34,8 +34,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import recall  # noqa: E402
 from memlib import (  # noqa: E402
-    MEM_ROOT, PERSON, LLMError, MemoryLock, audit, claude_json, connect, log_line,
-    read_doc, walk_memory,
+    MEM_ROOT, PERSON, UPDATES_HEAD, LLMError, MemoryLock, add_update, audit, claude_json, connect, log_line,
+    read_doc, redact, split_updates, walk_memory,
 )
 
 MAX_NEW = 3
@@ -306,6 +306,7 @@ def _forgotten(*parts):
 def write_memory(prop, session_id):
     if _forgotten(prop.get("name"), prop.get("description"), prop.get("body")):
         return None, "forgotten (forget.txt)"
+    prop = dict(prop, description=redact(prop.get("description")), body=redact(prop.get("body")))
     slug, fname = slugify(prop.get("name"), prop.get("type"))
     path = os.path.join(MEM_ROOT, fname)
     if os.path.exists(path):
@@ -378,6 +379,8 @@ def _read_fact(path):
     try:
         for line in open(path, encoding="utf-8"):
             line = line.rstrip("\n")
+            if line == UPDATES_HEAD:
+                break                    # lines added later are not value history
             if line.startswith("Current: "):
                 m = re.match(r"Current: (.*?)(?: \(as of ([^)]*)\))?$", line)
                 if m:
@@ -495,6 +498,11 @@ def write_fact(fact, session_date="", session_id=""):
     lines += ["", "Recorded automatically from conversations. A new value replaces the "
                   "current one and the old value stays in the history above, so nothing "
                   "here is ever lost. Session %s." % ((session_id or "?")[:8])]
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as fh:
+            added = split_updates(fh.read())[1]
+        if added:
+            lines += ["", UPDATES_HEAD, ""] + ["- %s (auto): %s" % u for u in added]
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
@@ -583,13 +591,13 @@ def run(transcript_path, session_id="", model="haiku", dry=False, verbose=True):
                 target = str(p.get("target", "")).strip()
                 detail = "%s\n      proposed: %s" % (
                     p.get("why", ""), (p.get("description") or "")[:200])
-                if not dry:
-                    con.execute(
-                        "INSERT INTO review(ts, kind, rels, detail, status) "
-                        "VALUES (?,?,?,?, 'open')",
-                        (time.time(), "update", target or "(unknown)", detail),
-                    )
-                written.append(("review", target or "(unknown)"))
+                if dry:
+                    written.append(("would-update", target))
+                    continue
+                done = add_update(target, p.get("description"))
+                if done == "added":
+                    audit(con, "update", target, detail[:300], "capture")
+                written.append(("update: " + done, target or "(unknown)"))
                 continue
 
             if dry:
@@ -600,13 +608,13 @@ def run(transcript_path, session_id="", model="haiku", dry=False, verbose=True):
                 audit(con, "capture", fname, (p.get("why") or "")[:200], "capture")
                 written.append(("new", fname))
             elif status.startswith("duplicate of"):
-                # Same subject already on disk: route as an update for review
-                # rather than writing a fourth file about it.
-                con.execute(
-                    "INSERT INTO review(ts, kind, rels, detail, status) VALUES (?,?,?,?, 'open')",
-                    (time.time(), "update", status[len("duplicate of "):],
-                     "new capture on the same subject: %s" % (p.get("description") or "")[:200]))
-                written.append(("dup->review", status[len("duplicate of "):]))
+                # Same subject already on disk: say it under that note rather
+                # than writing a fourth file about it.
+                twin = status[len("duplicate of "):]
+                done = add_update(twin, p.get("description"))
+                if done == "added":
+                    audit(con, "update", twin, (p.get("description") or "")[:300], "capture")
+                written.append(("same subject, " + done, twin))
             else:
                 written.append((status, p.get("name")))
         con.commit()

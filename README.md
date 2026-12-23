@@ -107,7 +107,8 @@ in the background  index, enrich, resolve contradictions, check claims are still
 - **Recall when a file is opened** ([`src/deliver.py`](src/deliver.py)). When
   Claude opens or edits a file that a note names, the note appears right there. At
   most one per file and four per session, and only when the note is really about
-  that file. Costs about 40 ms per tool call.
+  that file. About one in three helped in our test (44 graded, one person's notes),
+  against one in six without that rule. Costs about 40 ms per tool call.
 - **The picker, off by default** ([`src/picker.py`](src/picker.py)). A small model
   reads the 14 best candidates in the background and its picks arrive with the
   next tool call, so you never wait for it. See [below](#the-picker).

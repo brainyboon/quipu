@@ -160,6 +160,13 @@ class MidWork(unittest.TestCase):
                          "already opening that note")
         self.assertIn("feedback_checkout.md", self.say("f2", "Bash", command="cat web/cart/totals.ts | head"))
 
+    def test_only_files_really_opened_count(self):
+        touched = lambda c: deliver.files_touched("Bash", {"command": c})  # noqa: E731
+        self.assertEqual(touched("python3 - <<'E'\nopen('web/cart/totals.ts')\nE\ncat web/a.ts"), ["web/a.ts"])
+        note("feedback_settings.md", "Never edit the checkout settings by hand", "See `.claude/settings.json`.")
+        recall.build_index()
+        self.assertEqual(self.say("f4", "Read", file_path="/repo/.claude/settings.json"), "")
+
     def test_picks_arrive_once_and_only_for_their_message(self):
         job = {"session": "p1", "prompt": "please round the checkout totals properly", "context": ""}
         cands = [c["rel"] for c in recall.candidates(job["prompt"])]

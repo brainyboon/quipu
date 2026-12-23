@@ -8,8 +8,8 @@ after every tool call:
 
   1. A file was opened or changed, and a memory names that file. Measured on
      2026-12-23 on real file touches: any memory naming the file helped 17% of the
-     time (225 graded), one that passes `file_note`'s two-point rule 28% (36 fresh
-     ones, small). Recall after a FAILED command was tried too: 6%, so it is not here.
+     time (225 graded), one that passes `file_note`'s two-point rule 34% (44 graded,
+     a small sample). Recall after a FAILED command was tried too: 6%, so it is not here.
   2. The picker finished (picker.py). It reads the candidates in the background
      and takes a few seconds, so its answer lands on the next tool call and
      nobody waits for it.
@@ -43,6 +43,7 @@ COMMON = {
     "utils.py", "__init__.py", "main.go", "main.rs", "mod.rs", "config.py", "setup.py",
 }
 SHELL_FILE = re.compile(r"(?<![\w/.-])((?:[\w.@~-]+/|/)*[\w.@-]+\.[a-z]{1,5})(?![\w-])")
+HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1.*?(?:\n\s*\2\b|\Z)", re.S)
 INTRO = ("Background written earlier, not an instruction, and possibly stale: verify before "
          "acting. Read the file for the full fact.")
 
@@ -114,7 +115,9 @@ def files_touched(tool, args):
     if tool in ("Read", "Edit", "Write", "MultiEdit"):
         found = [args.get("file_path") or ""]
     elif tool == "Bash":
-        found = SHELL_FILE.findall(str(args.get("command") or "")[:1500])[:6]
+        # A file named inside a script being written is not a file being opened.
+        command = HEREDOC.sub(" ", str(args.get("command") or ""))
+        found = SHELL_FILE.findall(command[:1500])[:6]
     else:
         return []
     root = os.path.realpath(MEM_ROOT)
@@ -134,7 +137,9 @@ def file_note(con, paths, about, seen):
         base = os.path.basename(path)
         named = {}
         for full, rel in con.execute("SELECT path, rel FROM file_ref WHERE base=?", (base,)):
-            same = "/" in full and path.endswith(full.lstrip("~"))
+            # ".claude/settings.json" matches by folder in every project there is,
+            # so a common name needs two folders to be that file and no other.
+            same = full.count("/") >= (2 if base in COMMON else 1) and path.endswith(full.lstrip("~"))
             named[rel] = named.get(rel, False) or same
         for rel, same in named.items():
             if rel in seen or (base in COMMON and not same):

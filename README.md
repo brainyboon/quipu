@@ -1,6 +1,11 @@
 # Quipu
 
-**Claude Code forgets what you taught it. Quipu remembers, and brings it back at the moment it matters.**
+**Your coding agent forgets what you decided. Quipu remembers, and brings it back at the moment it matters.**
+
+On a public test of 61 bugs whose right fix was decided earlier, Claude Code had to be corrected
+**0.84 times per bug without memory and 0.08 with Quipu**. [The test](#on-61-bugs) and the code to repeat it are here.
+
+Works in Claude Code and Codex, and in Cursor as a beta.
 
 ![Session 1: the user says money is rounded once, at the end. Session 2, a new session: Claude opens the cart file and the rule is recalled.](assets/demo.gif)
 
@@ -16,12 +21,43 @@
 That is the whole setup. No account, no API key, no server, no database to run. It
 needs `python3`.
 
+<details>
+<summary><b>Codex</b></summary>
+
+```
+codex plugin marketplace add brainyboon/quipu
+codex plugin add quipu@brainyboon
+```
+
+Then open Codex, type `/hooks`, and approve Quipu's five entries. Codex runs no hook you have
+not approved.
+</details>
+
+<details>
+<summary><b>Cursor</b> (beta)</summary>
+
+```
+git clone https://github.com/brainyboon/quipu ~/.quipu
+python3 ~/.quipu/install.py cursor
+```
+
+It adds five lines to `~/.cursor/hooks.json`, keeps a copy of the old file, and
+`install.py cursor --remove` takes them out. Built to Cursor's documented hook format and
+tested against it, but not yet inside Cursor itself. If something is off, please open an issue.
+</details>
+
+All three share one memory per project: decide it in one, the others know.
+
+**Turn on the picker.** It is what the result above was measured with, and it is off until you
+say so, because it makes one small model call per message. Ask your agent to "run Quipu's
+`mem picker on`". [What it costs](#the-picker).
+
 **Start with a memory instead of an empty one.** Your old sessions are already on your
 disk. Ask Claude to "run Quipu's `mem past 10`" in your project and it learns from the
 last ten, one model call each.
 
-**What it uses.** Saving and tidying notes are model calls through `claude -p`,
-after a session ends and in the background. On a Claude subscription that is plan
+**What it uses.** Saving and tidying notes are model calls through `claude -p`, or
+`codex exec` if you only have Codex, after a session ends and in the background. On a Claude subscription that is plan
 usage. On an API key it is metered. `QUIPU_BACKGROUND=off` stops the background
 part. There is no telemetry.
 
@@ -30,7 +66,9 @@ part. There is no telemetry.
 - **You say it once.** When a session ends, the decisions, traps and standing rules
   in it become short notes. Most sessions write nothing.
 - **It comes back by itself.** The right notes appear with your message, and again
-  when Claude opens a file one of them is about.
+  when the agent opens a file one of them is about.
+- **It reads your git history.** When a file opens, the commit that explains why it is the
+  way it is comes with it, and Quipu says so if a later change undid it.
 - **It keeps up when things change.** A new value goes on top with its date, the old
   one stays below as history.
 - **You never wait for it.** No model runs between you and the answer. Recall takes
@@ -49,11 +87,11 @@ The big ones all have a Claude Code plugin now, so the difference is what comes 
 | what runs beside Claude | nothing between jobs | a local worker service | a background worker | their cloud, your server, or a local daemon |
 | where your memory lives | Markdown files on your disk | a SQLite file on your disk | their cloud | their cloud, your server, or your machine |
 | when it saves | session end | through the session | every five exchanges | in the background, and from git history |
-| other agents | no | yes, many | yes | yes, many |
+| other agents | Codex, Cursor (beta) | yes, many | yes | yes, many |
 
 From their own repositories, December 2026. They have far more users, and they work in
-more places. If you move between agents, start with claude-mem or Hindsight. If you
-live in Claude Code and want plain files, no service and no account, this is for you.
+more places. If you want plain files, no service, no account, and the best published
+result we know of on that test, this is for you.
 
 ## The picker
 
@@ -66,7 +104,7 @@ Finding the right note is the easy half. Choosing it is where memory systems los
 | **the picker** | 247 | **86 (35%)** | **52** |
 | a perfect choice | 108 | 108 | 54 |
 
-It is off because it is one small model call per message, about 2,300 tokens and 2 to 6
+It is off by default because it is one small model call per message, about 2,300 tokens and 2 to 6
 seconds, in the background. `src/mem picker on` starts it, `off` stops it, and it never
 goes past 300 calls a day (`QUIPU_PICKER_CAP`). One person's notes, graded by one model
 from the same family as the picker, so treat it as a strong hint and not a law.
@@ -79,7 +117,7 @@ scoring by names, topics or note type changed nothing.
 ```
 session start      a short profile of you, always loaded
 your message       recall: up to 4 notes, no model
-a file opens       recall: the note about that file
+a file opens       recall: the note about that file, and the commit that explains it
 session end        a model writes down what was worth keeping
 in the background  index, enrich, resolve contradictions, check claims are still true
 ```
@@ -109,9 +147,14 @@ in the background  index, enrich, resolve contradictions, check claims are still
   most one per file and four per session, and only when the note is really about
   that file. About one in three helped in our test (44 graded, one person's notes),
   against one in six without that rule. Costs about 40 ms per tool call.
+- **Commits that explain a file** ([`src/commits.py`](src/commits.py)). Among the last 40
+  commits on the file, the one whose message gives a reason and shares words with the task.
+  At most three per session, about 30 ms, no model. In 27 real sessions of ours, 21 of the
+  52 it showed were useful.
 - **The picker, off by default** ([`src/picker.py`](src/picker.py)). A small model
   reads the 14 best candidates in the background and its picks arrive with the
-  next tool call, so you never wait for it. See [below](#the-picker).
+  next tool call, so you never wait for it. A picked note arrives whole, one rule per line,
+  with the day it was decided. See [above](#the-picker).
 - **Corrections** ([`src/memlib.py`](src/memlib.py)). When a session learns that
   a note is out of date, a dated line is added under it and recall shows it beside
   the note. The note itself is never rewritten. Until 1.2.0 these went to a review
@@ -139,7 +182,47 @@ in the background  index, enrich, resolve contradictions, check claims are still
 
 ## Results
 
-### On a public benchmark
+### On 61 bugs
+
+[sde-bench](https://github.com/vectorize-io/sde-bench) is 61 bugs where the obvious fix passes the
+test you can see and fails a hidden one. What the hidden test wants was decided earlier: in a
+commit message, in a past conversation, or in a past conversation that was later corrected.
+The score is how many times the agent has to be corrected per bug, 5 at most. Lower is better.
+
+| corrections per bug | all 61 | from commits (28) | from conversations (27) | from corrected conversations (6) | the 47 never seen |
+| --- | --- | --- | --- | --- | --- |
+| Claude Code, no memory | 0.84 | 0.17 | 1.42 | 1.33 | 0.82 |
+| no memory, as published | 0.85 to 0.92 | | | | |
+| Hindsight, as published | 0.36 to 0.39 | | | | |
+| Hindsight, its newest version, as published | 0.26 | 0.29 | 0.22 | 0.33 | |
+| **Quipu** | **0.08** | **0.05** | **0.10** | **0.17** | **0.04** |
+
+Fixed right the first time: 40% without memory, 92% with it. One bug took 29 seconds
+instead of 72, and $0.15 of model use instead of $0.36, because an agent that knows the
+answer does not go looking for it. Claude Sonnet 5, three runs of everything, 366 in all.
+
+Read it honestly:
+
+- **It was made by the people behind Hindsight.** Their rows are the numbers they published,
+  ours are three full runs on our own machine with the same model, prompt, hidden tests and
+  limit. Our no-memory row lands close to theirs, which is the check that the setup matches.
+- **We tuned on 14 of the 61 bugs** and froze the version before the other 47 were opened.
+  Both numbers are above.
+- **One bug got worse with memory.** Its old commit message says "case-insensitive" and the
+  hidden test wants the opposite. Quipu repeated the message, and the agent believed it.
+- **It moves a little between runs:** 0.07, 0.08 and 0.10, against 0.85, 0.80 and 0.85.
+- **The picker was on.** Without it Quipu shows one line per note, and one line misses the
+  exception that the hidden test is about.
+- **It is one kind of work:** small repositories, bugs planted for the test, one at a time, and the answer is always
+  somewhere in the past. Real days are messier. The next section is ours.
+
+What moved the number most was not search. The agent found the right note, saw that the code
+did not do that, and decided the note was old. Now each note says when it was decided and that
+code which lacks it is not proof against it.
+
+Repeat it: [`bench/coding_test.py`](bench/coding_test.py).
+
+### On a public benchmark for facts
 
 Graded on [MemConflict](https://github.com/EngTurtle/hermes-memconflict), a
 benchmark of simulated users whose facts change over time, where a wrong answer
@@ -230,6 +313,7 @@ mem maintain                     when each background job last ran
 | `QUIPU_LOGS` | `~/.claude/quipu/logs` | logs |
 | `QUIPU_LLM_BASE_URL` | unset, uses `claude -p` | OpenAI-compatible endpoint for the offline passes |
 | `QUIPU_LLM_MODEL` | `qwen3.5-4b` | model name at that endpoint |
+| `QUIPU_LLM_AGENT` | `claude` when installed | `codex` runs the offline passes through `codex exec` |
 | `QUIPU_BACKGROUND` | `on` | `off` stops upkeep from starting itself; use it if you prefer a scheduler |
 | `QUIPU_PICKER_CAP` | `300` | most picker calls in one day |
 | `QUIPU_PICKER_MODEL` | `haiku` | model the picker uses |

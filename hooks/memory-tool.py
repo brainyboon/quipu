@@ -5,7 +5,6 @@ it speaks. Silent on almost every call, and any error here is swallowed: a memor
 problem must never get in the way of a tool call.
 """
 
-import json
 import os
 import sys
 
@@ -17,19 +16,22 @@ if not os.path.isdir(SRC):
 
 
 def main():
-    if os.environ.get("QUIPU_CHILD") or os.environ.get("CLAUDE_CODE_ENTRYPOINT", "").startswith("sdk"):
+    headless = (os.environ.get("CLAUDE_CODE_ENTRYPOINT", "").startswith("sdk")
+                and not os.environ.get("QUIPU_HEADLESS"))
+    if os.environ.get("QUIPU_CHILD") or headless:
         return
-    payload = json.load(sys.stdin)
+    sys.path.insert(0, SRC)
+    import hosts
+    payload = hosts.read_event()
     # A subagent works on a slice of the task and has its own window.
     if payload.get("agent_id") or not payload.get("session_id"):
         return
-    sys.path.insert(0, SRC)
+    hosts.project_dir(payload)
     import deliver
     text = deliver.after_tool(payload["session_id"], payload.get("tool_name") or "",
-                              payload.get("tool_input") or {})
+                              payload.get("tool_input") or {}, payload.get("cwd") or "")
     if text:
-        print(json.dumps({"hookSpecificOutput": {
-            "hookEventName": "PostToolUse", "additionalContext": text[:6000]}}))
+        print(hosts.answer(payload["host"], "PostToolUse", text[:8000]))
 
 
 if __name__ == "__main__":

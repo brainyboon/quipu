@@ -7,7 +7,6 @@ waits to be asked. It is deliberately ~350 tokens, because a line here costs
 tokens on every turn of every session forever, and the index file next to it
 already costs 6,000.
 """
-import json
 import os
 import sys
 
@@ -20,10 +19,12 @@ sys.path.insert(0, SRC)
 def main():
     if os.environ.get("QUIPU_CHILD"):
         return 0
+    import hosts
     try:
-        json.load(sys.stdin)
+        payload = hosts.read_event()
     except Exception:
-        pass
+        payload = {"host": "claude"}
+    hosts.project_dir(payload)
     try:
         import maintain
         maintain.start_if_idle()
@@ -63,8 +64,7 @@ def main():
     block = "\n\n".join(x for x in parts if x)
     if not block:
         return 0
-    print(json.dumps({"hookSpecificOutput": {
-        "hookEventName": "SessionStart", "additionalContext": block}}))
+    print(hosts.answer(payload["host"], "SessionStart", block))
     return 0
 
 

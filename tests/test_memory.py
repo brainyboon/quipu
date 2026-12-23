@@ -5,20 +5,23 @@
 """
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TMP = tempfile.mkdtemp(prefix="memtest-")
 os.environ["QUIPU_TRANSCRIPTS"] = os.path.join(TMP, "logs")
 os.makedirs(os.environ["QUIPU_TRANSCRIPTS"])
-sys.path.insert(0, os.path.join(HERE, "..", "src"))
-import capture, curate, deliver, maintain, memlib, picker, recall, sessions  # noqa: E402,E401
+sys.path[:0] = [os.path.join(HERE, "..", "src"), os.path.join(HERE, "..")]
+import capture, commits, curate, deliver, hosts, maintain, memlib, picker, recall, sessions  # noqa: E402,E401
 
 ROOT, _ = memlib.rebind(os.path.join(TMP, "memory"), os.path.join(TMP, "state"))
-deliver.MEM_ROOT, deliver.SESSIONS = ROOT, os.path.join(TMP, "state", "sessions")
+deliver.MEM_ROOT = picker.MEM_ROOT = ROOT
+deliver.SESSIONS = os.path.join(TMP, "state", "sessions")
 deliver.PICKER_ON = os.path.join(TMP, "state", "picker.on")
 maintain.STAMPS = os.path.join(TMP, "state", "maintain")
 LOG = os.path.join(os.environ["QUIPU_TRANSCRIPTS"], "s1.jsonl")
@@ -257,6 +260,133 @@ class IndexFile(unittest.TestCase):
             self.assertIn("feedback_r%d.md" % i, text + moved)
         again = curate.compact_memory_md(verbose=False)
         self.assertEqual(open(memlib.MEMORY_MD).read(), text, "a second run changes nothing")
+
+
+def git(folder, *args, day="2026-06-01"):
+    when = day + "T10:00:00"
+    subprocess.run(["git", "-C", folder, "-c", "user.name=t", "-c", "user.email=t@t", *args], check=True,
+                   capture_output=True, env=dict(os.environ, GIT_AUTHOR_DATE=when, GIT_COMMITTER_DATE=when))
+
+
+class Commits(unittest.TestCase):
+    """The reason a file is the way it is comes back when the file opens."""
+
+    WHY = ("Half cents round down because the bank rounds down, and a mismatch of one cent "
+           "rejects the whole payment file. Never use the default rounding here.")
+
+    def setUp(self):
+        self.repo = tempfile.mkdtemp(dir=TMP)
+        self.file = os.path.join(self.repo, "rounding.py")
+        git(self.repo, "init", "-q")
+        self.commit("def cents(x):\n    return round_half_down(x)\n    # bank rule\n", "fix: payment rounding",
+                    self.WHY + "\n\nCo-Authored-By: Someone Always <a@b.c>")
+
+    def commit(self, text, subject, body="", day="2026-06-01"):
+        with open(self.file, "w") as fh:
+            fh.write(text)
+        git(self.repo, "add", "-A")
+        git(self.repo, "commit", "-q", "-m", subject, *(["-m", body] if body else []), day=day)
+
+    def test_finds_the_reason_and_drops_the_trailer(self):
+        sha, text = commits.reason_for(self.file, "the payment file has a rounding mismatch")
+        self.assertIn("because the bank rounds down", text)
+        self.assertNotIn("Someone", text)
+        self.assertNotIn("undone", text)
+        self.assertIsNone(commits.reason_for(self.file, "payment rounding mismatch", shown=[sha]))
+
+    def test_says_when_a_later_change_undid_it(self):
+        self.commit("def cents(x):\n    return round(x)\n", "perf: simplify", day="2026-06-09")
+        self.assertIn("may have undone it", commits.reason_for(self.file, "payment rounding mismatch")[1])
+
+    def test_quiet_when_it_is_about_something_else(self):
+        self.assertIsNone(commits.reason_for(self.file, "make the header blue"))
+        self.assertIsNone(commits.reason_for(os.path.join(TMP, "no-such-file.py"), "payment rounding"))
+
+    def test_reaches_the_tool_hook_once(self):
+        deliver.start_turn("g1", "the payment file has a rounding mismatch, find out why")
+        call = ("g1", "Read", {"file_path": self.file}, self.repo)
+        self.assertIn("because the bank rounds down", deliver.after_tool(*call))
+        self.assertEqual(deliver.after_tool(*call), "")
+
+
+class WholeNote(unittest.TestCase):
+    def test_a_pick_brings_every_part_even_after_a_headline(self):
+        note("project_export.md", "Export quotes leading zeros as formulas",
+             "Rows end with CRLF. Everything else is quoted only when it must be.")
+        turn = deliver.start_turn("w1", "the export is shifting columns again, please fix it")
+        deliver.mark_seen("w1", ["project_export.md"])
+        deliver.shown_as_lines("w1", ["project_export.md"])
+        text = picker.whole("project_export.md", "Export quotes leading zeros as formulas")
+        deliver.park("w1", turn, [{"rel": "project_export.md", "title": "export", "whole": True, "text": text}])
+        self.assertIn("CRLF", deliver.after_tool("w1", "Grep", {}))
+
+    def test_a_changed_number_is_a_correction(self):
+        note("project_cap.md", "Backoff is capped at 60 seconds for every retry",
+             "The retry backoff is capped at 60 seconds for every retry.")
+        self.assertEqual(memlib.add_update("project_cap.md", "Backoff is capped at 30 seconds for every retry",
+                                           "2026-07-01"), "added")
+        self.assertTrue(picker.whole("project_cap.md", "x").startswith("CHANGED SINCE"))
+
+
+class OtherAgents(unittest.TestCase):
+    def test_codex_edit_and_answer(self):
+        e = hosts.read_event(json.dumps({
+            "session_id": "c1", "turn_id": "t", "cwd": "/w", "tool_name": "apply_patch",
+            "tool_input": {"command": "*** Begin Patch\n*** Update File: src/pay.py\n@@\n-a\n+b\n"}}))
+        self.assertEqual((e["host"], e["tool_name"]), ("codex", "Edit"))
+        self.assertEqual(deliver.files_touched(e["tool_name"], e["tool_input"]), ["src/pay.py"])
+        self.assertEqual(json.loads(hosts.answer("codex", "PostToolUse", "hi")),
+                         {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "hi"}})
+
+    def test_cursor_event_and_answer(self):
+        e = hosts.read_event(json.dumps({
+            "conversation_id": "k1", "cursor_version": "3", "workspace_roots": ["/w"],
+            "tool_name": "Shell", "tool_input": "{\"command\": \"cat src/pay.py\"}"}))
+        self.assertEqual((e["session_id"], e["cwd"], e["tool_name"]), ("k1", "/w", "Bash"))
+        self.assertEqual(deliver.files_touched(e["tool_name"], e["tool_input"]), ["src/pay.py"])
+        self.assertEqual(json.loads(hosts.answer("cursor", "postToolUse", "hi")), {"additional_context": "hi"})
+
+    def test_reads_all_three_session_logs(self):
+        said = {"type": "text", "text": "hello there"}
+        for line in ({"type": "user", "message": {"content": [said]}},
+                     {"role": "user", "message": {"content": [dict(said, text="<user_query>hello there</user_query>")]}},
+                     {"type": "response_item", "payload": {"type": "message", "role": "user",
+                      "content": [{"type": "input_text", "text": "hello there"}]}}):
+            role, text = hosts.turn_of(line)
+            self.assertEqual((role, text.strip()), ("user", "hello there"))
+        self.assertIsNone(hosts.turn_of({"type": "response_item", "payload": {
+            "type": "message", "role": "user", "content": [{"type": "input_text", "text": "<environment_context>x"}]}}))
+
+    def test_plugin_files_match_the_installer(self):
+        import install
+        folder = os.path.join(HERE, "..", "hooks")
+        for agent in install.EVENTS:
+            path = os.path.join(folder, agent + ".json")
+            if not os.path.exists(path):         # the private tree keeps them elsewhere
+                path = os.path.join(HERE, "..", "export", "public", "hooks", agent + ".json")
+            hooks = install.load(path)["hooks"]
+            self.assertEqual(sorted(hooks), sorted(install.EVENTS[agent]))
+            for event, what in install.EVENTS[agent].items():
+                line = hooks[event][0] if agent == "cursor" else hooks[event][0]["hooks"][0]
+                self.assertIn(install.HOOKS[what][0], line["command"])
+                self.assertEqual(line["timeout"], install.HOOKS[what][1])
+
+    def test_installer_keeps_what_was_there(self):
+        import install
+        home = tempfile.mkdtemp(dir=TMP)
+        for agent in ("codex", "cursor"):
+            path = os.path.join(home, agent, "hooks.json")
+            os.makedirs(os.path.dirname(path))
+            mine = {"hooks": {"Stop": [{"command": "echo mine"}]}}
+            with open(path, "w") as fh:
+                json.dump(mine, fh)
+            with mock.patch.object(install, "config", lambda a, p=path: p), mock.patch("builtins.print"):
+                install.change(agent)
+                install.change(agent)            # twice must not double anything
+                hooks = install.load(path)["hooks"]
+                self.assertEqual(sorted(map(len, hooks.values())), [1] * 6)
+                install.change(agent, remove=True)
+                self.assertEqual(install.load(path)["hooks"], mine["hooks"])
 
 
 if __name__ == "__main__":

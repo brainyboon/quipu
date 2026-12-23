@@ -16,7 +16,6 @@ It is deliberately fire-and-forget: compaction must not wait for a model. The
 capture runs detached and its proposals land in the review queue like any other.
 """
 
-import json
 import os
 import subprocess
 import sys
@@ -36,7 +35,9 @@ def main():
     if os.environ.get("QUIPU_CHILD"):
         return 0
     try:
-        payload = json.load(sys.stdin)
+        import hosts
+        payload = hosts.read_event()
+        hosts.project_dir(payload)
     except Exception:
         return 0
 

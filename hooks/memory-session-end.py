@@ -12,7 +12,6 @@ of a hook is killed when the hook exits and that silently stopped every other
 job for nine days.
 """
 
-import json
 import os
 import subprocess
 import sys
@@ -28,6 +27,12 @@ if not os.path.isdir(MEMDIR):
     sys.stderr.write("memory-session-end: cannot find src at %s\n" % MEMDIR)
     sys.exit(0)
 sys.path.insert(0, MEMDIR)
+import hosts  # noqa: E402
+try:
+    EVENT = hosts.read_event() if __name__ == "__main__" else {}
+except Exception:
+    EVENT = {"host": "claude"}
+hosts.project_dir(EVENT)
 from memlib import LOG_DIR as LOGDIR, ROLE, STATE_ROOT as STATE, detach_kwargs  # noqa: E402
 STAMP = os.path.join(STATE, "last-maintenance")
 
@@ -68,12 +73,16 @@ def main():
     if os.environ.get("QUIPU_CHILD"):
         return 0
 
-    try:
-        payload = json.load(sys.stdin)
-    except Exception:
-        payload = {}
+    payload = EVENT
 
     py = sys.executable
+    if payload.get("host") != "claude":
+        # Codex gives a closing hook about a second: hand the session over and leave.
+        transcript = payload.get("transcript_path") or ""
+        if os.path.exists(transcript) and os.path.getsize(transcript) >= MIN_TRANSCRIPT_BYTES:
+            detach([py, os.path.join(MEMDIR, "capture.py"), "session", "--transcript", transcript,
+                    "--session-id", payload.get("session_id") or ""], "memory-capture.out")
+        return 0
 
     # Inline: the store must never be left over the loader's cap. Compaction
     # rewrites MEMORY.md, so only the primary (QUIPU_ROLE=primary) runs it and

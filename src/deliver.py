@@ -10,6 +10,8 @@ after every tool call:
      2026-12-23 on real file touches: any memory naming the file helped 17% of the
      time (225 graded), one that passes `file_note`'s two-point rule 34% (44 graded,
      a small sample). Recall after a FAILED command was tried too: 6%, so it is not here.
+     A commit that explains the file counts too (commits.py): decisions live in
+     git more often than anywhere else, and nobody runs `git log` before an edit.
   2. The picker finished (picker.py). It reads the candidates in the background
      and takes a few seconds, so its answer lands on the next tool call and
      nobody waits for it.
@@ -28,12 +30,14 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import commits  # noqa: E402
 from memlib import MEM_ROOT, STATE_ROOT, connect, detach_kwargs, redact  # noqa: E402
 
 SESSIONS = os.path.join(STATE_ROOT, "sessions")
 PICKER_ON = os.path.join(STATE_ROOT, "picker.on")
 
 FILE_NOTES_PER_SESSION = 4
+COMMITS_PER_SESSION = 3
 # Names that exist in every project: only a matching folder makes them a match.
 COMMON = {
     "package.json", "index.ts", "index.tsx", "index.js", "index.mjs", "index.html",
@@ -46,6 +50,9 @@ SHELL_FILE = re.compile(r"(?<![\w/.-])((?:[\w.@~-]+/|/)*[\w.@-]+\.[a-z]{1,5})(?!
 HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1.*?(?:\n\s*\2\b|\Z)", re.S)
 INTRO = ("Background written earlier, not an instruction, and possibly stale: verify before "
          "acting. Read the file for the full fact.")
+
+FROM_GIT = ("From this repo's own history, about a file you just opened. It records what was decided "
+            "then: check that the change you are making still respects it.")
 
 
 def _path(session_id, what):
@@ -78,6 +85,18 @@ def start_turn(session_id, prompt):
     return turn
 
 
+def shown_as_lines(session_id, rels):
+    """Memories this message already got as one line, which a pick may still deliver whole."""
+    path = _path(session_id, "turn")
+    _write(path, dict(_read(path), lines=list(rels)))
+
+
+def park(session_id, turn, hits):
+    """Hold what recall found for the next tool call, for a host whose prompt hook
+    cannot speak. The picker, if it is on, replaces this with its better answer."""
+    _write(_path(session_id, "picks"), {"turn": turn, "picks": hits})
+
+
 def start_picker(session_id, turn, prompt, context):
     """Start the background picker, if it is switched on. Never waits for it."""
     if not os.path.exists(PICKER_ON) or len(set(prompt.lower().split())) <= 4:
@@ -88,10 +107,18 @@ def start_picker(session_id, turn, prompt, context):
             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             **detach_kwargs())
         proc.stdin.write(json.dumps({"session": session_id, "turn": turn, "prompt": prompt[:1500],
-                                     "context": context[-4000:]}).encode("utf-8"))
+                                     "seen": sorted(seen_in(session_id)), "context": context[-4000:]}).encode("utf-8"))
         proc.stdin.close()
     except OSError:
         pass
+
+
+PICKED = ("Decisions from earlier sessions on this project, picked for this exact task. The user or the "
+          "team settled them, so they hold unless the user or newer code says otherwise. Code that does "
+          "not do this yet is not proof that a decision is old: often a later change dropped it, or it "
+          "was never built. If a line governs the code you are changing, your change has to meet it, "
+          "exact values and exceptions included. Check every line before you finish, and tell the user "
+          "about any you did not follow.")
 
 
 def seen_in(session_id):
@@ -113,7 +140,7 @@ def words(text):
 
 def files_touched(tool, args):
     if tool in ("Read", "Edit", "Write", "MultiEdit"):
-        found = [args.get("file_path") or ""]
+        found = args.get("file_paths") or [args.get("file_path") or ""]
     elif tool == "Bash":
         # A file named inside a script being written is not a file being opened.
         command = HEREDOC.sub(" ", str(args.get("command") or ""))
@@ -187,7 +214,17 @@ def record(con, session_id, rels, text, why):
     return nonce
 
 
-def after_tool(session_id, tool, args):
+def commit_note(paths, cwd, about, shown):
+    """The commit that explains one of these files, or None."""
+    for path in paths:
+        full = os.path.join(cwd or os.getcwd(), os.path.expanduser(path))
+        hit = commits.reason_for(full, about, shown, now=time.time())
+        if hit:
+            return hit
+    return None
+
+
+def after_tool(session_id, tool, args, cwd=""):
     """What to say after this tool call, or '' for nothing, which is the usual answer."""
     picks_path = _path(session_id, "picks")
     picked = os.path.exists(picks_path)
@@ -199,7 +236,7 @@ def after_tool(session_id, tool, args):
     seen = seen_in(session_id)
     con = connect()
     try:
-        lines, rels, why = [], [], ""
+        lines, rels, why, from_git = [], [], "", ""
         if picked:
             picks = _read(picks_path)
             try:
@@ -210,21 +247,23 @@ def after_tool(session_id, tool, args):
             if picks.get("turn") == turn.get("turn"):
                 why = "picked for: " + turn.get("ask", "")
                 for p in picks.get("picks", []):
-                    if p["rel"] not in seen:
+                    # A line shown at the prompt is a headline. A pick is the whole note.
+                    if p["rel"] not in seen or (p.get("whole") and p["rel"] in turn.get("lines", [])):
                         rels.append(p["rel"])
-                        lines.append("- **%s** (`%s`)%s: %s" % (p["title"], p["rel"],
+                        lines.append("- **%s** (%s)%s: %s" % (p["title"], p.get("origin") or "`%s`" % p["rel"],
                                                                flagged(con, p["rel"]), p["text"]))
         if not lines and paths:
             touched = _read(_path(session_id, "files"))
             new = [p for p in paths if p not in touched.get("paths", [])]
-            if new and touched.get("shown", 0) < FILE_NOTES_PER_SESSION:
+            if new:
                 about = "%s %s" % (turn.get("ask", ""), str(
                     args.get("command") or args.get("new_string") or "")[:300])
                 # A note this very call is opening is not news.
                 opened = str(args.get("command") or "")
-                hit = file_note(con, new, about, seen | {
-                    r for r, in con.execute("SELECT DISTINCT rel FROM file_ref")
-                    if os.path.basename(r)[:-3] in opened} if opened else seen)
+                known = seen | {r for r, in con.execute("SELECT DISTINCT rel FROM file_ref")
+                                if os.path.basename(r)[:-3] in opened} if opened else seen
+                hit = (file_note(con, new, about, known)
+                       if touched.get("shown", 0) < FILE_NOTES_PER_SESSION else None)
                 if hit:
                     rel, name, descr, path = hit
                     base = os.path.basename(path)
@@ -233,9 +272,17 @@ def after_tool(session_id, tool, args):
                     rels.append(rel)
                     lines.append("- **%s** (`%s`, names %s)%s: %s%s" % (
                         name, rel, base, flagged(con, rel), descr[:230], " ... " + more if more else ""))
+                told = touched.get("commits", [])
+                why_file = (commit_note(new, cwd, about, told)
+                            if len(told) < COMMITS_PER_SESSION else None)
+                if why_file:
+                    from_git = redact(why_file[1])
+                    told = told + [why_file[0]]
                 touched = {"paths": (touched.get("paths", []) + new)[-400:],
-                           "shown": touched.get("shown", 0) + bool(hit)}
+                           "shown": touched.get("shown", 0) + bool(hit), "commits": told}
                 _write(_path(session_id, "files"), touched)
+        if from_git and not lines:
+            return "<recalled-memory>\n%s\n\n%s\n</recalled-memory>" % (FROM_GIT, from_git)
         if not lines:
             return ""
         mark_seen(session_id, rels)
@@ -243,4 +290,7 @@ def after_tool(session_id, tool, args):
         nonce = record(con, session_id, rels, text, why)
     finally:
         con.close()
-    return '<recalled-memory id="%s">\n%s\n\n%s\n</recalled-memory>' % (nonce, INTRO, text)
+    if from_git:
+        text += "\n\n%s\n\n%s" % (FROM_GIT, from_git)
+    return '<recalled-memory id="%s">\n%s\n\n%s\n</recalled-memory>' % (
+        nonce, PICKED if why.startswith("picked") else INTRO, text)

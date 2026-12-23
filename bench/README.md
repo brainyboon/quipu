@@ -1,8 +1,36 @@
-# Benchmark: MemConflict
+# Benchmarks
 
-How the numbers in the main README were produced, and how to reproduce them.
+Two tests: real bugs whose answer was decided earlier (sde-bench), and facts that change over
+time (MemConflict).
 
-## The harness
+## sde-bench: 61 bugs
+
+[`coding_test.py`](coding_test.py) runs it. Every run's result: [`results/coding_test.json`](results/coding_test.json).
+
+```bash
+git clone https://github.com/vectorize-io/sde-bench
+git clone https://github.com/mahmoud/boltons
+export SDEBENCH=$PWD/sde-bench/sdebench BOLTONS=$PWD/boltons BENCH_PY=/path/to/python3.11   # with pytest
+python3 coding_test.py learn     # about 5 minutes, small model calls
+python3 coding_test.py run       # 366 agent runs, about 45 minutes at -j 6
+```
+
+- **What each arm gets.** Without memory: the repository with its git history, and the past
+  conversations as files next to it, as in the official runner. With Quipu: the same repository
+  and a store that learned from those conversations plus 140 unrelated ones, through the same
+  code that learns from your own old sessions.
+- **No peeking.** On macOS the agent runs in a sandbox that cannot read the hidden tests or the
+  other runs.
+- **Tuning.** 14 bugs from six families were used while building. The version was frozen before
+  the other 47 were run. `report` prints both.
+- **Hindsight's rows** are the numbers its authors published for the same model, not a run of ours.
+- **Measured on the version tagged 1.4.0**, with the picker on.
+
+## MemConflict
+
+How the MemConflict numbers in the main README were produced, and how to reproduce them.
+
+### The harness
 
 [hermes-memconflict](https://github.com/EngTurtle/hermes-memconflict) runs
 memory providers against MemConflict: 30 simulated users whose facts change over
@@ -11,7 +39,7 @@ Honcho, mem0, Hindsight, Supermemory, RetainDB, OpenViking and Mnemosyne came
 out of it. [`memconflict_adapter.py`](memconflict_adapter.py) drops in as one
 more provider.
 
-## Keeping it fair
+### Keeping it fair
 
 - **One judge for every row.** The published table was judged by gemma-4-12b.
   Our GPU runs qwen3.5-4b, and the harness documents that scores from those two
@@ -32,13 +60,13 @@ more provider.
   and graded once on users 0 to 4. The version reported was picked by a rule
   written down before any result came in: best score on the tuning users.
 
-## Hardware
+### Hardware
 
 The model checkpoint, `AxionML/Qwen3.5-4B-NVFP4`, needs a Blackwell GPU. One AWS
 `g7.2xlarge` (RTX PRO 4500 Blackwell, 32 GiB) runs `vllm-gen` at 0.85 of memory
 and `vllm-embed` at 0.07.
 
-## Run
+### Run
 
 ```bash
 git clone --recurse-submodules https://github.com/EngTurtle/hermes-memconflict
@@ -76,7 +104,7 @@ run_score $PWD/quipu run && run_summarize $PWD/quipu run
 Run one user first (`--end-idx 1`). It catches a broken setup in minutes and
 tells you how long the full run will take.
 
-## Results
+### Results
 
 Users 0 to 4, 616 questions. "Score" is the harness's macro answer accuracy,
 "per question" is micro accuracy, and "evidence in top 5" is SEH@5.
@@ -93,7 +121,7 @@ Users 0 to 4, 616 questions. "Score" is the harness's macro answer accuracy,
 Filing one conversation took 1.6 s against mem0's 31.6 on the same machine, and
 the answering model received 1,507 characters per question against mem0's 2,759.
 
-## What each change was worth
+### What each change was worth
 
 Graded on the tuning users (5 and 6).
 

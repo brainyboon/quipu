@@ -33,6 +33,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import recall  # noqa: E402
+from hosts import turn_of  # noqa: E402
 from memlib import (  # noqa: E402
     MEM_ROOT, PERSON, UPDATES_HEAD, LLMError, MemoryLock, add_update, audit, claude_json, connect, get_meta,
     log_line, read_doc, redact, set_meta, split_updates, walk_memory,
@@ -40,7 +41,7 @@ from memlib import (  # noqa: E402
 
 MAX_NEW = 3
 MIN_TURNS = 4
-MIN_CHARS = 1200
+MIN_CHARS = 500          # five short messages can settle a rule
 SESSION_CHARS = 14000
 
 SYSTEM = (
@@ -157,11 +158,17 @@ At most %d memories. Each object:
                  has to match, so use the words someone would actually type.
   "body"     2-6 sentences. State the fact, then why it matters, then how to act
              on it. Name the real files, commands and services. No narrative.
+             A rule or decision with several parts needs EVERY part, exact:
+             each value, limit, order, exception and edge case as it was finally
+             agreed, and what was tried or proposed and rejected. Half a rule is
+             worse than none, because it gets followed.
   "why"      one sentence on why this deserves to be permanent
 
 Rules:
 - Never invent a fact that is not in the conversation.
 - Prefer "update" over "new" when an existing memory covers the same subject.
+- For an "update", "body" states the whole rule as it stands NOW, not only the
+  part that moved, and says what it replaces.
 - Output the JSON object and nothing else.
 
 CONVERSATION DATE: %s
@@ -205,18 +212,10 @@ def read_session(transcript_path):
             row = json.loads(line)
         except ValueError:
             continue
-        kind = row.get("type")
-        if kind not in ("user", "assistant"):
+        said = turn_of(row)
+        if not said:
             continue
-        msg = row.get("message") or {}
-        content = msg.get("content")
-        if isinstance(content, list):
-            content = " ".join(
-                c.get("text", "") for c in content
-                if isinstance(c, dict) and c.get("type") == "text"
-            )
-        if not isinstance(content, str):
-            continue
+        kind, content = said
         content = re.sub(r"<[a-z-]+>.*?</[a-z-]+>", " ", content, flags=re.S)
         content = re.sub(r"\s+", " ", content).strip()
         if len(content) < 15:
@@ -303,7 +302,7 @@ def _forgotten(*parts):
     return forgotten(*parts)
 
 
-def write_memory(prop, session_id):
+def write_memory(prop, session_id, session_date=""):
     if _forgotten(prop.get("name"), prop.get("description"), prop.get("body")):
         return None, "forgotten (forget.txt)"
     prop = dict(prop, description=redact(prop.get("description")), body=redact(prop.get("body")))
@@ -316,7 +315,7 @@ def write_memory(prop, session_id):
         return None, "duplicate of %s" % twin
 
     body = (prop.get("body") or "").strip()
-    stamp = time.strftime("%Y-%m-%d")
+    stamp = (session_date or time.strftime("%Y-%m-%d"))[:10]     # when it was said, not when it was read
     body += (
         "\n\nCaptured automatically from a session on %s (session %s). "
         "Nothing here was verified after the session ended; check paths and "
@@ -513,6 +512,15 @@ def write_fact(fact, session_date="", session_id=""):
     return fname, status
 
 
+def changed(prop):
+    """What an update has to say: the rule as it now stands, and its headline when
+    that adds something."""
+    head, body = (prop.get("description") or "").strip(), (prop.get("body") or "").strip()
+    words = set(re.findall(r"\w{4,}", head.lower()))
+    said = len(words & set(re.findall(r"\w{4,}", body.lower()))) >= 0.7 * len(words)
+    return body if body and said else ("%s %s" % (head, body)).strip()
+
+
 def propose_all(text, n_turns, model="haiku", session_date=""):
     """(memories, facts) worth keeping from session text already in hand.
 
@@ -597,7 +605,7 @@ def run(transcript_path, session_id="", model="haiku", dry=False, verbose=True, 
                 if dry:
                     written.append(("would-update", target))
                     continue
-                done = add_update(target, p.get("description"))
+                done = add_update(target, changed(p), day=session_date or None)
                 if done == "added":
                     audit(con, "update", target, detail[:300], "capture")
                 written.append(("update: " + done, target or "(unknown)"))
@@ -606,7 +614,7 @@ def run(transcript_path, session_id="", model="haiku", dry=False, verbose=True, 
             if dry:
                 written.append(("would-write", p.get("name")))
                 continue
-            fname, status = write_memory(p, session_id)
+            fname, status = write_memory(p, session_id, session_date)
             if fname:
                 audit(con, "capture", fname, (p.get("why") or "")[:200], "capture")
                 written.append(("new", fname))
@@ -614,7 +622,7 @@ def run(transcript_path, session_id="", model="haiku", dry=False, verbose=True, 
                 # Same subject already on disk: say it under that note rather
                 # than writing a fourth file about it.
                 twin = status[len("duplicate of "):]
-                done = add_update(twin, p.get("description"))
+                done = add_update(twin, changed(p), day=session_date or None)
                 if done == "added":
                     audit(con, "update", twin, (p.get("description") or "")[:300], "capture")
                 written.append(("same subject, " + done, twin))

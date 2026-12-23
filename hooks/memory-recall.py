@@ -33,6 +33,13 @@ ROOT = os.environ.get("CLAUDE_PLUGIN_ROOT") or os.path.dirname(HERE)
 SRC = os.path.join(ROOT, "src")
 RECALL = os.path.join(SRC, "recall.py")
 sys.path.insert(0, SRC)
+import hosts  # noqa: E402
+# The event comes before the imports below: it says which project's memory this is.
+try:
+    EVENT = hosts.read_event() if __name__ == "__main__" else {}
+except Exception:
+    sys.exit(0)
+hosts.project_dir(EVENT)
 from memlib import LOG_DIR, MEM_ROOT, PERSON, STATE_ROOT, redact  # noqa: E402
 import deliver  # noqa: E402
 from recall import relevant_update  # noqa: E402
@@ -141,17 +148,10 @@ def recent_turns(lines):
             row = json.loads(line)
         except ValueError:
             continue
-        if row.get("type") not in ("user", "assistant"):
+        said = hosts.turn_of(row)
+        if not said:
             continue
-        msg = row.get("message") or {}
-        content = msg.get("content")
-        if isinstance(content, list):
-            content = " ".join(
-                c.get("text", "") for c in content
-                if isinstance(c, dict) and c.get("type") == "text"
-            )
-        if not isinstance(content, str):
-            continue
+        content = said[1]
         content = clean(content)
         if len(content) < 12 or is_machine_turn(content):
             continue
@@ -212,14 +212,12 @@ def main():
     # A script's `claude -p` or an SDK agent is not the operator asking. By
     # December they were a fifth of all recalls: translation batches and image
     # checks being handed notes about something else.
-    if os.environ.get("CLAUDE_CODE_ENTRYPOINT", "").startswith("sdk"):
+    # Set QUIPU_HEADLESS=1 to want memory in `claude -p` runs as well.
+    if (os.environ.get("CLAUDE_CODE_ENTRYPOINT", "").startswith("sdk")
+            and not os.environ.get("QUIPU_HEADLESS")):
         return 0
 
-    try:
-        payload = json.load(sys.stdin)
-    except Exception:
-        return 0
-
+    payload = EVENT
     try:
         import maintain
         maintain.start_if_idle()
@@ -261,8 +259,9 @@ def main():
     cut = (0.0 if any("useful" in h for h in hits)
            else 0.45 if any("cos" in h for h in hits) else 0.72)
     if os.path.exists(deliver.PICKER_ON):
-        # A better judge is already reading. Say only what is fairly sure now.
-        hits = [h for h in hits if h.get("useful", 1) >= SURE_ENOUGH]
+        # A better judge is already reading. Say only what is fairly sure now, and
+        # in a store too small to be sure of anything, say nothing.
+        hits = [h for h in hits if h.get("useful", 0) >= SURE_ENOUGH]
         if not hits:
             log(session_id, prompt, [], "left-to-picker")
             return 0
@@ -302,7 +301,7 @@ def main():
         log(session_id, prompt, [], "all-seen")
         return 0
 
-    lines, used = [], 0
+    lines, used, parked = [], 0, []
     for h in fresh:
         note = ""
         if h.get("superseded_by"):
@@ -330,11 +329,17 @@ def main():
             break
         used += len(line)
         lines.append(line)
-        seen.add(h["rel"])
+        parked.append({"rel": h["rel"], "title": h["title"], "text": snippet})
+        if payload["host"] != "cursor":
+            seen.add(h["rel"])
 
     save_state(state_path, seen, served_terms | topic)
     prune_state()
     log(session_id, prompt, fresh[: len(lines)], "hit")
+    deliver.shown_as_lines(session_id, [p["rel"] for p in parked])
+    if payload["host"] == "cursor":
+        deliver.park(session_id, turn, parked)
+        return 0
 
     # A nonce proves the block actually reached the model. Both known
     # silent-failure modes on this path report success while injecting nothing,
@@ -370,12 +375,7 @@ def main():
         + lines + ["</recalled-memory>"]
     )[:HARD_BUDGET]
 
-    print(json.dumps({
-        "hookSpecificOutput": {
-            "hookEventName": "UserPromptSubmit",
-            "additionalContext": context_block,
-        }
-    }))
+    print(hosts.answer(payload["host"], "UserPromptSubmit", context_block))
     return 0
 
 

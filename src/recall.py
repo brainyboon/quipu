@@ -700,11 +700,13 @@ def candidates(prompt, context="", limit=14):
     """The best guesses for one message, weak ones included, for a picker that
     reads them (see picker.py). Nothing here has been judged worth showing."""
     lex = search(prompt, context=context, limit=limit)
-    if not lex:
-        return []
     try:
         pool = search_hybrid(prompt, context=context, limit=40)
-        scored = score_useful(prompt, context, lex[0]["query_terms"], pool) if pool else None
+        # A bug report says "rows are shifted" and the note says "quote only what
+        # needs quoting". No shared word is a reason to stay quiet when nobody
+        # reads the result; here somebody does.
+        terms = lex[0]["query_terms"] if lex else []
+        scored = score_useful(prompt, context, terms, pool) if pool else None
     except Exception:
         scored = pool = None
     return (scored or pool or lex)[:limit]

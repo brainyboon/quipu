@@ -20,6 +20,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 
 try:                       # POSIX
@@ -453,6 +454,9 @@ UPDATE_LINE = re.compile(r"^- (20\d\d-\d\d-\d\d) \(auto\): (.+)$", re.M)
 MAX_UPDATES = 8
 
 
+UPDATE_CHARS = 1000        # room for every part of a changed rule, not just its headline
+
+
 def split_updates(raw):
     """(the note as written, [(day, text)] newest first) for one memory file."""
     i = raw.find("\n" + UPDATES_HEAD + "\n")
@@ -470,7 +474,10 @@ def add_update(rel, text, day=None):
     so nothing is rewritten here. The line is added, dated and marked (auto),
     recall shows it beside the note, and git holds every version.
     """
-    text = re.sub(r"\s+", " ", redact(text or "")).strip()[:300]
+    text = re.sub(r"\s+", " ", redact(text or "")).strip()
+    if len(text) > UPDATE_CHARS:         # end on a whole statement, never mid-word
+        text = text[:UPDATE_CHARS]
+        text = text[:max(text.rfind(". ") + 1, text.rfind(" "))]
     path = os.path.realpath(os.path.join(MEM_ROOT, rel or ""))
     if not text or not rel or not path.startswith(os.path.realpath(MEM_ROOT) + os.sep):
         return "nothing to add"
@@ -482,7 +489,10 @@ def add_update(rel, text, day=None):
     except OSError:
         return "no such memory"
     words = _content_words(text)
-    if len(words & _content_words(note)) >= 0.8 * len(words):
+    # "Cap it at 30s, not 60s" is all old words around one new number, and that
+    # number is the whole correction.
+    news = _numbers(text) - _numbers(note)
+    if not news and len(words & _content_words(note)) >= 0.8 * len(words):
         return "already says it"
     # A later line on the same point replaces the earlier one.
     kept = [(d, t) for d, t in updates
@@ -491,6 +501,10 @@ def add_update(rel, text, day=None):
     write_atomic(path, note.rstrip("\n") + "\n\n" + UPDATES_HEAD + "\n\n"
                  + "\n".join("- %s (auto): %s" % u for u in kept) + "\n")
     return "added"
+
+
+def _numbers(text):
+    return set(re.findall(r"\d+(?:[.:]\d+)*", re.sub(r"\b\d{4}-\d\d-\d\d\b", "", text)))
 
 
 def _content_words(text):
@@ -610,6 +624,33 @@ def _openai_chat(prompt, system=None, timeout=300, max_tokens=None):
         raise LLMError("unexpected response shape: %s" % str(d)[:200])
 
 
+# Whose subscription the offline passes run on: "claude", "codex", or empty for
+# whichever is installed, Claude first.
+LLM_AGENT = os.environ.get("QUIPU_LLM_AGENT", "").strip().lower()
+
+
+def _codex(prompt, system, timeout, env):
+    """The same question through a Codex subscription: no hooks, no tools to write
+    with, no session file left behind."""
+    fd, out = tempfile.mkstemp(prefix="mem-codex-")
+    os.close(fd)
+    try:
+        proc = subprocess.run(
+            [shutil.which("codex") or "codex", "exec", "--ephemeral", "--skip-git-repo-check",
+             "--ignore-user-config", "--ignore-rules", "--disable", "hooks", "-s", "read-only",
+             "-c", "model_reasoning_effort=low", "-o", out, "-"],
+            input=("%s\n\n%s" % (system, prompt) if system else prompt), capture_output=True,
+            text=True, timeout=timeout, env=env, cwd=tempfile.gettempdir())
+        if proc.returncode != 0:
+            raise LLMError("codex exec exit %s: %s" % (proc.returncode, (proc.stderr or "")[-300:]))
+        with open(out, encoding="utf-8") as fh:
+            return fh.read().strip()
+    except subprocess.TimeoutExpired:
+        raise LLMError("codex exec timed out after %ss" % timeout)
+    finally:
+        os.unlink(out)
+
+
 def claude(prompt, model="haiku", timeout=300, system=None):
     """Run a prompt through `claude -p`, billed to whatever your Claude CLI uses.
 
@@ -625,6 +666,8 @@ def claude(prompt, model="haiku", timeout=300, system=None):
 
     env = dict(os.environ)
     env["QUIPU_CHILD"] = "1"
+    if LLM_AGENT == "codex" or not (LLM_AGENT or shutil.which("claude")) and shutil.which("codex"):
+        return _codex(prompt, system, timeout, env)
     cmd = [
         shutil.which("claude") or "claude", "-p",
         "--model", model,
@@ -636,6 +679,9 @@ def claude(prompt, model="haiku", timeout=300, system=None):
         # alone still left MCP tools that can run code, so both flags are needed.
         "--tools", "",
         "--strict-mcp-config",
+        # No settings and no skills either: the user's own rules file was read on
+        # every call, 6,000 tokens that had nothing to do with the question.
+        "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence",
     ]
     if system:
         cmd += ["--append-system-prompt", system]

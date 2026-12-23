@@ -40,8 +40,8 @@ from memlib import (  # noqa: E402
 )
 
 MAX_NEW = 3
-MIN_TURNS = 4
-MIN_CHARS = 500          # five short messages can settle a rule
+MIN_TURNS = 2            # one long message and its answer can settle a rule
+MIN_CHARS = 500
 SESSION_CHARS = 14000
 
 SYSTEM = (

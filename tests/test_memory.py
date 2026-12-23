@@ -241,6 +241,19 @@ class PastSessions(unittest.TestCase):
         got = [os.path.basename(p) for p in capture.past_sessions(folder, {"c"}, 5)]
         self.assertEqual(got, ["a.jsonl"])
 
+    def test_one_long_message_is_enough_and_small_talk_is_not(self):
+        def session(text):
+            path = os.path.join(TMP, "short.jsonl")
+            with open(path, "w") as fh:
+                for who, line in (("user", text), ("assistant", "Understood, I will write it that way from now on.")):
+                    fh.write(json.dumps({"type": who, "message": {"role": who, "content": line}}) + "\n")
+            return path
+        with mock.patch.object(capture, "propose_all", return_value=([], [])) as asked, mock.patch("builtins.print"):
+            capture.run(session("We never promise a delivery date. " * 20), dry=True)
+            self.assertEqual(asked.call_count, 1)
+            capture.run(session("Write a short reply to Tom."), dry=True)
+            self.assertEqual(asked.call_count, 1)
+
 
 class IndexFile(unittest.TestCase):
     def test_never_left_over_the_loader_cap(self):

@@ -24,7 +24,8 @@ python3 coding_test.py run       # 366 agent runs, about 45 minutes at -j 6
 - **Tuning.** 14 bugs from six families were used while building. The version was frozen before
   the other 47 were run. `report` prints both.
 - **Hindsight's rows** are the numbers its authors published for the same model, not a run of ours.
-- **Measured on the version tagged 1.4.0**, with the picker on.
+- **Measured on the version tagged 1.4.0**, with the picker on, and again with it off (`quipu-picker-off` in the
+  results file). The picker-off runs were added later the same day, same version, same setup.
 
 ## MemConflict
 

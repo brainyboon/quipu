@@ -3,7 +3,8 @@
 **Your coding agent forgets what you decided. Quipu remembers, and brings it back at the moment it matters.**
 
 On a public test of 61 bugs whose right fix was decided earlier, Claude Code had to be corrected
-**0.84 times per bug without memory and 0.08 with Quipu**. [The test](#on-61-bugs) and the code to repeat it are here.
+**0.84 times per bug without memory and 0.08 with Quipu and its [picker](#the-picker) on**, or 0.42 with
+the picker off, which is how it installs. [The test](#on-61-bugs) and the code to repeat it are here.
 
 Works in Claude Code and Codex, and in Cursor as a beta.
 
@@ -48,7 +49,7 @@ tested against it, but not yet inside Cursor itself. If something is off, please
 
 All three share one memory per project: decide it in one, the others know.
 
-**Turn on the picker.** It is what the result above was measured with, and it is off until you
+**Turn on the picker.** It takes the result above from 0.42 to 0.08, and it is off until you
 say so, because it makes one small model call per message. Ask your agent to "run Quipu's
 `mem picker on`". [What it costs](#the-picker).
 
@@ -195,11 +196,12 @@ The score is how many times the agent has to be corrected per bug, 5 at most. Lo
 | no memory, as published | 0.85 to 0.92 | | | | |
 | Hindsight, as published | 0.36 to 0.39 | | | | |
 | Hindsight, its newest version, as published | 0.26 | 0.29 | 0.22 | 0.33 | |
-| **Quipu** | **0.08** | **0.05** | **0.10** | **0.17** | **0.04** |
+| Quipu, picker off (as installed) | 0.42 | 0.04 | 0.75 | 0.72 | 0.35 |
+| **Quipu, picker on** | **0.08** | **0.05** | **0.10** | **0.17** | **0.04** |
 
-Fixed right the first time: 40% without memory, 92% with it. One bug took 29 seconds
-instead of 72, and $0.15 of model use instead of $0.36, because an agent that knows the
-answer does not go looking for it. Claude Sonnet 5, three runs of everything, 366 in all.
+Fixed right the first time: 40% without memory, 64% with the picker off, 92% with it on. With
+it on, one bug took 29 seconds instead of 72, and $0.15 of model use instead of $0.36, because an agent that knows the
+answer does not go looking for it. Claude Sonnet 5, three runs of everything, 549 in all.
 
 Read it honestly:
 
@@ -211,8 +213,8 @@ Read it honestly:
 - **One bug got worse with memory.** Its old commit message says "case-insensitive" and the
   hidden test wants the opposite. Quipu repeated the message, and the agent believed it.
 - **It moves a little between runs:** 0.07, 0.08 and 0.10, against 0.85, 0.80 and 0.85.
-- **The picker was on.** Without it Quipu shows one line per note, and one line misses the
-  exception that the hidden test is about.
+- **The picker matters.** Without it Quipu shows one line per note, and one line misses the
+  exception that the hidden test is about. For what was decided in a commit it makes no difference.
 - **It is one kind of work:** small repositories, bugs planted for the test, one at a time, and the answer is always
   somewhere in the past. Real days are messier. The next section is ours.
 
